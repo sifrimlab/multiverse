@@ -280,6 +280,10 @@ class ArtifactManifest:
     the source-of-truth digest; ``runtime_image_identity`` records what
     actually ran. The two are linked by ``built_from``, verified at
     promotion (STRATEGY M2 dual-digest)."""
+    runtime_environment: Optional[Dict[str, Any]] = None
+    """Where and under which guarantees the run executed: hardware
+    fingerprint, engine/runtime version, and which isolation properties were
+    actually enforced (PLAN v2 §6.1 — never claim an unenforced limit)."""
     schema_version: str = ARTIFACT_MANIFEST_SCHEMA_VERSION
 
     # ---- serialization ----
@@ -311,6 +315,8 @@ class ArtifactManifest:
             out["resource_observations"] = self.resource_observations.to_dict()
         if self.runtime_image_identity is not None:
             out["runtime_image_identity"] = self.runtime_image_identity.to_dict()
+        if self.runtime_environment is not None:
+            out["runtime_environment"] = dict(self.runtime_environment)
         return out
 
     @classmethod
@@ -361,6 +367,11 @@ class ArtifactManifest:
                 resource_observations=(
                     ResourceObservations.from_dict(data["resource_observations"])
                     if data.get("resource_observations") is not None
+                    else None
+                ),
+                runtime_environment=(
+                    dict(data["runtime_environment"])
+                    if data.get("runtime_environment") is not None
                     else None
                 ),
             )
@@ -506,6 +517,7 @@ _NONDETERMINISTIC_FIELDS: Sequence[Sequence[str]] = (
     ("produced_by", "mvd_version"),
     ("state_transitions",),
     ("resource_observations",),
+    ("runtime_environment",),
 )
 
 

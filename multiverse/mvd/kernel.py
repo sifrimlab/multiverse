@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
+from ..version import PLATFORM_VERSION, git_commit
 from ..artifact import (BootContext, compute_params_hash,
                         new_physical_attempt_id)
 from ..broker import ResourceBroker, reconstruct_ledger_from_journal
@@ -32,8 +33,8 @@ class KernelConfig:
     """Knobs the kernel cares about at boot."""
 
     state_root: Path
-    mvd_version: str = "0.1.0-mvd"
-    git_commit: Optional[str] = None
+    mvd_version: str = PLATFORM_VERSION
+    git_commit: Optional[str] = field(default_factory=git_commit)
     accept_degraded: bool = False
     paused: bool = False
     """If True, the kernel refuses new ``submit_run`` calls until
@@ -79,6 +80,8 @@ class Kernel:  # implements KernelAPI
         self._idempotency_index: Dict[str, str] = {}
         self._event_subscribers: Dict[str, List[asyncio.Queue[KernelEvent]]] = {}
         self._execution_tasks: Dict[str, asyncio.Task[None]] = {}
+        # Boot of the last journal record per attempt (filled by replay).
+        self._last_boot: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # boot / shutdown
@@ -99,9 +102,12 @@ class Kernel:  # implements KernelAPI
         reader = JournalReader(JournalLayout.at(self._config.state_root / "journal"))
         self._registry = RunRegistry()
         self._idempotency_index.clear()
+        self._last_boot.clear()
         all_records = list(reader.replay().records)
         for record in all_records:
             attempt = record.physical_attempt_id
+            if attempt:
+                self._last_boot[attempt] = record.mvd_boot_id
             if record.kind is JournalKind.JOB_INTENT and attempt:
                 run_record = new_run_record(
                     physical_attempt_id=attempt,
@@ -138,6 +144,8 @@ class Kernel:  # implements KernelAPI
                 workspace = labels.get("multiverse.workspace")
                 if workspace:
                     run_record.workspace_dir = str(workspace)
+            elif record.kind is JournalKind.RUN_TOMBSTONED:
+                run_record.hidden = True
             elif record.kind is JournalKind.PROMOTE_PREPARE:
                 run_record.workspace_dir = record.payload.get("workspace_dir")
                 run_record.artifact_dir = record.payload.get("final_artifact_dir")
@@ -176,6 +184,65 @@ class Kernel:  # implements KernelAPI
                 state = self._registry.get(attempt).primary_state
                 if state.is_terminal:
                     self._broker.release(attempt, reason="crash_recovery")
+
+    async def reconcile_interrupted(self) -> List[Dict[str, str]]:
+        """End the runs a dead process left non-terminal; call after replay.
+
+        Only one kernel at a time can hold this journal: the writer takes an
+        exclusive flock at construction and keeps it until shutdown. So a
+        non-terminal run whose last record came from an earlier boot has no
+        live driver. Its container went with that process (an Apptainer
+        child dies with its parent) or was orphaned (a Docker container
+        outlives its daemon; it is removed here, best-effort). The run then
+        ends with the outcome that matches how far it got: before promotion
+        it FAILED, a requested cancel is
+        CANCELLED, and a crash in promotion or evaluation becomes
+        RECOVERY_PENDING, as :meth:`_drive_execution` does for a live crash.
+        TRAINING_SUCCEEDED has no honest exit in the state machine and is
+        left as it is.
+
+        Returns ``[{physical_attempt_id, from_state, to_state, boot_id}]``.
+        """
+        P = PrimaryState
+        paths = {
+            P.PENDING: [P.FAILED], P.ADMITTED: [P.FAILED], P.RUNNING: [P.FAILED],
+            P.CANCEL_REQUESTED: [P.CANCELLED],
+            P.EVALUATING: [P.EVALUATION_FAILED, P.RECOVERY_PENDING],
+            P.EVALUATION_FAILED: [P.RECOVERY_PENDING],
+            P.PROMOTING: [P.PROMOTION_FAILED, P.RECOVERY_PENDING],
+            P.PROMOTION_FAILED: [P.RECOVERY_PENDING],
+        }
+        me = self._boot.boot_id
+        done: List[Dict[str, str]] = []
+        for record in list(self._registry.records.values()):
+            attempt = record.physical_attempt_id
+            start = record.primary_state
+            owner = self._last_boot.get(attempt)
+            if start not in paths or not owner or owner == me:
+                continue
+            if attempt in self._execution_tasks:
+                continue
+            self._remove_orphan_containers(attempt)
+            reason = (f"interrupted: the process that ran it (boot {owner[:8]}) stopped "
+                      f"while the run was {start.value}; resubmit to run it again")
+            for to_state in paths[start]:
+                await self.transition(attempt, to_state=to_state, reason=reason)
+            self._last_boot[attempt] = me
+            if self._broker is not None and attempt in self._broker.ledger.by_attempt:
+                self._broker.release(attempt, reason="crash_recovery")
+            done.append({"physical_attempt_id": attempt, "from_state": start.value,
+                         "to_state": record.primary_state.value, "boot_id": owner})
+        return done
+
+    def _remove_orphan_containers(self, attempt: str) -> None:
+        engine = getattr(getattr(self._executor, "supervisor", None), "engine", None)
+        if engine is None:
+            return
+        try:
+            for info in engine.list_by_labels(labels={"multiverse.run_id": attempt}):
+                engine.remove(info.container_id, force=True)
+        except Exception:  # best-effort: the run still ends; GC finds leftovers
+            pass
 
     async def shutdown(self) -> None:
         """Cancel in-flight execution tasks and close the journal writer."""
@@ -360,6 +427,48 @@ class Kernel:  # implements KernelAPI
                 payload={"from_state": record.primary_state.value},
             )
         )
+
+    async def tombstone_run(
+        self, *, physical_attempt_id: str, reason: Optional[str] = None
+    ) -> None:
+        """Hide a terminal run from listings (journaled, so it survives
+        ``rebuild-index``). Artifacts are untouched; physical removal stays
+        with ``gc``. Idempotent. Raises ``ValueError`` for a live run.
+        """
+        if not self._registry.has(physical_attempt_id):
+            self._tombstone_legacy(physical_attempt_id, reason)
+            return
+        record = self._registry.get(physical_attempt_id)
+        if record.hidden:
+            return
+        if not record.primary_state.is_terminal:
+            raise ValueError(
+                f"run {physical_attempt_id} is {record.primary_state.value}; "
+                "cancel it before hiding it"
+            )
+        record.hidden = True
+        self._journal.append(
+            JournalKind.RUN_TOMBSTONED,
+            payload={"reason": reason},
+            physical_attempt_id=physical_attempt_id,
+            logical_run_id=record.logical_run_id,
+        )
+        self._journal.commit()
+
+    def _tombstone_legacy(self, physical_attempt_id: str, reason: Optional[str]) -> None:
+        """Imported pre-kernel runs (LEGACY_IMPORT) are terminal by construction
+        and never enter the registry; hide them by journal record alone."""
+        # ponytail: journal scan per call; hiding is a rare, manual action.
+        reader = JournalReader(JournalLayout.at(self._config.state_root / "journal"))
+        kinds = {r.kind for r in reader.replay().records
+                 if r.physical_attempt_id == physical_attempt_id}
+        if JournalKind.LEGACY_IMPORT not in kinds:
+            self._registry.get(physical_attempt_id)  # raises the usual unknown-run error
+        if JournalKind.RUN_TOMBSTONED in kinds:
+            return
+        self._journal.append(JournalKind.RUN_TOMBSTONED, payload={"reason": reason},
+                             physical_attempt_id=physical_attempt_id)
+        self._journal.commit()
 
     async def query_run(self, *, physical_attempt_id: str) -> Dict[str, Any]:
         """Return a read-only snapshot of one run (see :class:`KernelAPI`).

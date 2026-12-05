@@ -1,4 +1,4 @@
-"""Dataset ingestion, manifest hashing, and registry registration."""
+"""Dataset ingestion, manifest hashing, and catalog registration."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import Any, Dict, List, Optional
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import registry_db
 from .logging_utils import get_logger
 
 # scanpy / mudata / muon are imported lazily inside functions that load data so that
@@ -161,7 +160,22 @@ def resolve_manifest_path(
     if not slug:
         raise ValueError("Either manifest_path or slug must be provided.")
     safe_slug = sanitize_slug(slug)
-    return Path(registry_db.DATASETS_DIR).resolve() / safe_slug / "dataset.yaml"
+    # State store first (user-registered), then the shipped source store, so
+    # slug lookups still work when $MULTIVERSE_STATE_DIR is outside the
+    # checkout (issue #39; symmetric with resolve_model_manifest_path).
+    from .state_paths import builtin_datasets_dir
+
+    from .state_paths import resolve_state_root
+
+    state_candidate = (
+        resolve_state_root() / "store" / "datasets" / safe_slug / "dataset.yaml"
+    ).resolve()
+    if state_candidate.is_file():
+        return state_candidate
+    builtin_candidate = (builtin_datasets_dir() / safe_slug / "dataset.yaml").resolve()
+    if builtin_candidate.is_file():
+        return builtin_candidate
+    return state_candidate
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -178,9 +192,13 @@ def _processed_placeholder_path(manifest_path: Path) -> str:
 
 
 def register_from_manifest(
-    manifest_path: str, update: Optional[bool] = None
+    manifest_path: str, update: Optional[bool] = None, *,
+    state_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Register a dataset manifest into SQLite, metadata only and idempotent.
+    """Register a dataset manifest into the catalog, metadata only and idempotent.
+
+    Appends one ``dataset_registered`` event to ``<state_root>/catalog`` (the
+    process state root by default); nothing when the catalog already matches.
 
     STRATEGY v2 §8: every declared path goes through the registration
     hardening pipeline before any side-effect. ``raw_files`` entries that
@@ -200,7 +218,7 @@ def register_from_manifest(
     dataset_dir = path.parent
 
     # Activate registration hardening (STRATEGY v2 §8). Path escapes are
-    # refused at parse time — before SQLite is even opened.
+    # refused at parse time — before the catalog is touched.
     from .registration import validate_paths_in_mapping
 
     validate_paths_in_mapping(raw, root=dataset_dir)
@@ -234,45 +252,29 @@ def register_from_manifest(
                 )
         processed_path = _processed_placeholder_path(path)
 
-    registry_db.init_db()
-    existing = registry_db.get_dataset_by_slug(slug)
-    if existing:
-        existing_hash = existing.get("manifest_hash")
-        if existing_hash == manifest_hash and not update:
-            return {
-                "action": "noop",
-                "dataset_id": existing["id"],
-                "slug": slug,
-                "message": "Dataset already registered and manifest unchanged.",
-            }
-        if update is None:
-            raise RuntimeError(
-                "Dataset already registered with changed manifest. Re-run with update=True to replace."
-            )
-        if update is False:
-            return {
-                "action": "skipped",
-                "dataset_id": existing["id"],
-                "slug": slug,
-                "message": "Dataset changed but update declined.",
-            }
+    from .catalog import CatalogLog
+    from .catalog.register import RegistrationChanged, register_dataset
+    from .state_paths import resolve_state_root
 
-    dataset_id = registry_db.upsert_dataset_from_manifest(
-        slug=slug,
-        name=manifest.name,
-        path=processed_path,
-        omics_available=manifest.omics,
-        batch_key=batch_key,
-        cell_type_key=cell_type_key,
-        manifest_path=str(path),
-        manifest_hash=manifest_hash,
-        status="READY",
-    )
+    log = CatalogLog(Path(state_root) if state_root is not None else resolve_state_root())
+    record = {
+        "slug": slug, "name": manifest.name, "path": processed_path,
+        "omics": list(manifest.omics), "batch_key": batch_key,
+        "cell_type_key": cell_type_key, "manifest_path": str(path),
+        "manifest_hash": manifest_hash,
+    }
+    try:
+        action = register_dataset(log, record, update=update)
+    except RegistrationChanged as exc:
+        raise RuntimeError(str(exc)) from exc
+    messages = {
+        "noop": "Dataset already registered and manifest unchanged.",
+        "skipped": "Dataset changed but update declined.",
+    }
     return {
-        "action": "updated" if existing else "inserted",
-        "dataset_id": dataset_id,
+        "action": action,
         "slug": slug,
-        "message": f"Dataset '{manifest.name}' registered from manifest.",
+        "message": messages.get(action, f"Dataset '{manifest.name}' registered from manifest."),
     }
 
 

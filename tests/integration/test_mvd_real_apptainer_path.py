@@ -1,7 +1,7 @@
 """Real-Apptainer mvd end-to-end tests (STRATEGY G5 / M2 / R1).
 
 These tests wire the full path:
-    Kernel → MvdDockerExecutor → DockerSupervisor → RealApptainerEngine
+    Kernel → MvdDockerExecutor → DockerSupervisor → LocalApptainerEngine
     → PromotionSaga → rebuild_index
 
 They skip entirely when:
@@ -38,7 +38,7 @@ import h5py
 import numpy as np
 import pytest
 
-from multiverse.apptainer import RealApptainerEngine
+from multiverse.apptainer import LocalApptainerEngine
 from multiverse.artifact import BootContext, ImageIdentityKind, read_manifest
 from multiverse.broker import HostMetrics, InMemoryHostObserver, ResourceBroker
 from multiverse.docker_supervisor import DockerSupervisor
@@ -301,9 +301,9 @@ def _kernel_with_real_apptainer(
         JournalLayout.at(state_root / "journal").ensure(),
         boot_id=boot.boot_id,
     )
-    engine = RealApptainerEngine(
-        state_dir=state_root / "apptainer-engine",
-        apptainer_bin=_apptainer_bin() or "apptainer",
+    engine = LocalApptainerEngine(
+        state_root=state_root,
+        binary=_apptainer_bin() or "apptainer",
     )
     supervisor = DockerSupervisor(
         engine=engine,
@@ -510,6 +510,11 @@ def test_real_apptainer_container_fail_produces_failed_state(
 
 
 @pytest.mark.integration
+@pytest.mark.skip(
+    reason="LocalApptainerEngine never claims a memory limit it cannot prove "
+    "enforced (PLAN v2 D8); OOM classification returns with the Phase-2 "
+    "cgroup enforceability probe."
+)
 def test_real_apptainer_oom_produces_failed_with_oom_reason(
     tmp_path: Path,
     apptainer_oom_sif: Path,

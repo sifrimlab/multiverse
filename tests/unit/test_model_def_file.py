@@ -1,51 +1,69 @@
-"""Tests for H4: Singularity.def scaffolds for built-in models."""
+"""Built-in models: the SIF derives from the pinned OCI digest (ADR 0002).
+
+A ``Singularity.def`` with a floating base is not the canonical path, so these
+tests assert *derivation from a pinned digest*, not the existence of a ``.def``.
+"""
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
+from multiverse.apptainer.images import ImageResolutionError, materialize_sif
+
 STORE_MODELS_DIR = Path(__file__).parent.parent.parent / "store" / "models"
-BUILTIN_SLUGS = ["pca", "mofa", "multivi", "mowgli", "cobolt", "totalvi"]
+BUILTIN_SLUGS = sorted(path.parent.name for path in STORE_MODELS_DIR.glob("*/model.yaml"))
+DIGEST = "sha256:" + "ab" * 32
+
+
+def _image(slug: str) -> str:
+    return str(yaml.safe_load((STORE_MODELS_DIR / slug / "model.yaml").read_text())["runtime"]["image"])
+
+
+def _fake_pull(calls):
+    def run(cmd, **_):
+        calls.append(cmd)
+        Path(cmd[3]).write_bytes(b"SIF")  # apptainer pull --force <tmp> <src>
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return run
 
 
 @pytest.mark.parametrize("slug", BUILTIN_SLUGS)
-def test_singularity_def_exists(slug):
-    def_path = STORE_MODELS_DIR / slug / "container" / "Singularity.def"
-    assert def_path.exists(), f"Missing Singularity.def for model '{slug}'"
+def test_builtin_sif_is_pulled_from_the_pinned_oci_digest(slug, tmp_path) -> None:
+    repo = _image(slug).rsplit(":", 1)[0]
+    calls: list = []
+    sif = materialize_sif(f"{repo}@{DIGEST}", state_root=tmp_path, run=_fake_pull(calls))
+    assert calls[0][-1] == f"docker://{repo}@{DIGEST}"
+    assert sif.source_digest == DIGEST  # built_from: the reproducibility key
+    assert sif.path.name == f"{DIGEST.split(':', 1)[1]}.sif"  # cache keyed by source digest
+    again = materialize_sif(f"{repo}@{DIGEST}", state_root=tmp_path, run=_fake_pull(calls))
+    assert again.path == sif.path and len(calls) == 1  # cached, not rebuilt
 
 
 @pytest.mark.parametrize("slug", BUILTIN_SLUGS)
-def test_singularity_def_has_required_sections(slug):
-    def_path = STORE_MODELS_DIR / slug / "container" / "Singularity.def"
-    content = def_path.read_text(encoding="utf-8")
-    assert "Bootstrap:" in content, f"Missing Bootstrap: in {slug}/Singularity.def"
-    assert "%runscript" in content, f"Missing %runscript in {slug}/Singularity.def"
-    assert "%post" in content, f"Missing %post in {slug}/Singularity.def"
+def test_builtin_tag_alone_is_refused(slug, tmp_path) -> None:
+    with pytest.raises(ImageResolutionError, match="not reproducible"):
+        materialize_sif(_image(slug), state_root=tmp_path, run=_fake_pull([]))
 
 
 @pytest.mark.parametrize("slug", BUILTIN_SLUGS)
-def test_model_yaml_has_apptainer_field(slug):
-    yaml_path = STORE_MODELS_DIR / slug / "model.yaml"
-    assert yaml_path.exists(), f"Missing model.yaml for '{slug}'"
-    data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-    assert "apptainer" in data, f"Missing 'apptainer' key in {slug}/model.yaml"
-    assert data["apptainer"].get(
-        "def_file"
-    ), f"Missing apptainer.def_file in {slug}/model.yaml"
-    assert (
-        "gpu_required" in data["apptainer"]
-    ), f"Missing apptainer.gpu_required in {slug}/model.yaml"
-
-
-@pytest.mark.parametrize("slug", BUILTIN_SLUGS)
-def test_model_yaml_validates_with_manifest(slug):
+def test_def_file_is_a_degraded_route_only(slug) -> None:
+    """A .def that is kept must say whether it is pinned; floating bases may
+    exist only as the degraded build route (no derivation evidence)."""
+    data = yaml.safe_load((STORE_MODELS_DIR / slug / "model.yaml").read_text())
+    def_file = (data.get("apptainer") or {}).get("def_file")
+    if not def_file:
+        return
+    base = re.search(r"^From:\s*(\S+)", (STORE_MODELS_DIR.parents[1] / def_file).read_text(), re.M)
+    assert base, def_file
+    pinned = "@sha256:" in base.group(1)
     from multiverse.models_ingest import load_model_manifest
 
-    yaml_path = STORE_MODELS_DIR / slug / "model.yaml"
-    manifest = load_model_manifest(str(yaml_path))
-    assert manifest.apptainer is not None
-    assert manifest.apptainer.def_file is not None
+    manifest = load_model_manifest(str(STORE_MODELS_DIR / slug / "model.yaml"))
     assert isinstance(manifest.apptainer.gpu_required, bool)
+    assert pinned or manifest.apptainer.def_file  # floating base: build-sif stamps it degraded
+

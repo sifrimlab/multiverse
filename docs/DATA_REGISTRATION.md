@@ -1,6 +1,6 @@
 # Data Registration
 
-This how-to explains how to make a prepared dataset visible to multiverse through the Streamlit **Registry** tab. The CLI equivalent is `make register slug=<slug>` or `uv run multiverse register-dataset --slug <slug>`.
+This how-to explains how to make a prepared dataset visible to multiverse through the Streamlit **Catalog** view. The CLI equivalent is `make register slug=<slug>` or `uv run multiverse data register --slug <slug>`.
 
 Use [Data Preparation](DATA_PREPARATION.md) for notebook-side formatting details. This page focuses on onboarding the prepared files into the platform.
 
@@ -14,22 +14,19 @@ Registration tells multiverse:
 - which `.obs` column is the batch key;
 - which `.obs` column is the cell-type key.
 
-[IMAGE: Registry Tab Ingestion Wizard]
-
 ## Tutorial: Register a Dataset Visually
 
 1. Start multiverse and open the Streamlit GUI.
-2. Open the **Registry** tab.
-3. Expand **Register New Dataset**.
-4. Switch on **Build manifest from fields** if you do not already have a `dataset.yaml`.
-5. Enter a descriptive dataset name, for example `PBMC Multiome RNA+ATAC`.
-6. Select available omics: `rna`, `atac`, `adt`, or `other`.
-7. Enter the path to each prepared `.h5ad` or `.h5mu` file.
-8. Enter `batch_key`, for example `donor_id`, `sample`, or `chemistry`.
-9. Enter `cell_type_key`, for example `cell_type`, `annotation`, or `cell_ontology_class`.
-10. Click **Register Dataset**.
-11. Click **Refresh Registry**.
-12. Confirm the dataset appears with status `READY`.
+2. Open the **Catalog** view and expand **Register a dataset or model**.
+3. Choose **dataset from fields** if you do not already have a `dataset.yaml`.
+4. Enter a descriptive dataset name, for example `PBMC Multiome RNA+ATAC`, and a slug.
+5. Select available omics: `rna`, `atac`, `adt`, or `other`.
+6. Enter the processed `.h5mu`/`.h5ad`, or the path to each raw `.h5ad`.
+7. Enter the obs batch key, for example `donor_id`, `sample`, or `chemistry`.
+8. Enter the obs cell-type key, for example `cell_type`, `annotation`, or `cell_ontology_class`.
+9. Click **Register dataset**.
+10. Raw-file datasets appear under **Not preprocessed yet**: click **Preprocess**.
+11. Confirm the dataset appears in the Datasets table.
 
 ## Hello World Dataset
 
@@ -95,15 +92,15 @@ the raw-ingestion workflow.
 For a dataset stored at `store/datasets/hello_pbmc/dataset.yaml`:
 
 ```bash
-uv run multiverse register-dataset --slug hello_pbmc
+uv run multiverse data register --slug hello_pbmc
 # or with an explicit manifest path
-uv run multiverse register-dataset --manifest store/datasets/hello_pbmc/dataset.yaml
+uv run multiverse data register --manifest store/datasets/hello_pbmc/dataset.yaml
 ```
 
 Use `--update` when you intentionally changed an existing manifest:
 
 ```bash
-uv run multiverse register-dataset --slug hello_pbmc --update
+uv run multiverse data register --slug hello_pbmc --update
 ```
 
 ## Reference: `dataset.yaml` Fields
@@ -135,7 +132,7 @@ flowchart TD
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| Dataset does not appear after registration | Registry view is cached. | Click **Refresh Registry**. |
+| Dataset does not appear after registration | The GUI reads another state root. | Check the sidebar's **State root** (registration writes `MULTIVERSE_STATE_DIR`). |
 | Registration fails with missing file | `raw_files` path is wrong. | Make paths relative to `store/datasets/<slug>/`. |
 | Batch metrics are skipped | Batch column missing or has one value. | Check `adata.obs[batch_key].value_counts()` in Jupyter. |
 | Label metrics are skipped | `cell_type_key` missing or misspelled. | Confirm the column name exactly matches `.obs`. |

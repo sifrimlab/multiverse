@@ -114,6 +114,14 @@ class KernelSocketClient:
             "list_runs", {"state": state, "logical_run_id": logical_run_id}
         )
 
+    async def tombstone_run(
+        self, *, physical_attempt_id: str, reason: Optional[str] = None
+    ) -> None:
+        """Hide a terminal run from listings (journaled)."""
+        await self._call(
+            "tombstone_run", {"physical_attempt_id": physical_attempt_id, "reason": reason}
+        )
+
     async def health(self) -> Dict[str, Any]:
         """Return the kernel's health/status snapshot."""
         return await self._call("health", {})

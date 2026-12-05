@@ -1,41 +1,13 @@
-"""Tests for H1: ApptainerSpec in ModelManifest and asset_registry query surface."""
+"""Tests for H1: ApptainerSpec in ModelManifest and the catalog record it yields."""
 
 from __future__ import annotations
 
-import sqlite3
-import tempfile
-from pathlib import Path
 
 import pytest
-import yaml
 
-from multiverse.asset_registry import (get_asset_registry_connection,
-                                       get_model_gpu_flag, get_model_sif_path,
-                                       init_asset_registry, set_model_sif_path)
+from multiverse.catalog import CatalogLog
 from multiverse.models_ingest import (ApptainerSpec, ModelManifest,
                                       load_model_manifest)
-
-
-def _insert_model(
-    conn, slug, version, sif_path=None, gpu_required=0, docker_image="img:1.0"
-):
-    conn.execute(
-        """INSERT OR REPLACE INTO models
-        (slug, version, name, docker_image, supported_omics, manifest_path, manifest_hash, status, sif_path, gpu_required)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)""",
-        (
-            slug,
-            version,
-            slug,
-            docker_image,
-            '["any"]',
-            f"/{slug}/model.yaml",
-            "hash",
-            sif_path,
-            gpu_required,
-        ),
-    )
-    conn.commit()
 
 
 def test_apptainer_spec_roundtrip():
@@ -76,61 +48,37 @@ def test_model_manifest_neither_raises():
         )
 
 
-def test_get_model_sif_path_present():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        state_root = Path(tmpdir)
-        init_asset_registry(state_root)
-        conn = get_asset_registry_connection(state_root)
-        _insert_model(conn, "pca", "1.0.0", sif_path="/hpc/pca.sif")
-        result = get_model_sif_path(conn, "pca", "1.0.0")
-        conn.close()
-        assert result == "/hpc/pca.sif"
+def _register(tmp_path, apptainer: str):
+    from multiverse.models_ingest import register_model_from_manifest
+
+    d = tmp_path / "store" / "models" / "m"
+    d.mkdir(parents=True)
+    (d / "model.yaml").write_text(
+        'name: m\nversion: "1.0.0"\nsupported_omics: ["any"]\n'
+        'runtime:\n  image: "img:1.0"\n' + apptainer)
+    register_model_from_manifest(str(d / "model.yaml"), state_root=tmp_path)
+    return CatalogLog(tmp_path).state().models[("m", "1.0.0")]
 
 
-def test_get_model_sif_path_docker_only():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        state_root = Path(tmpdir)
-        init_asset_registry(state_root)
-        conn = get_asset_registry_connection(state_root)
-        _insert_model(conn, "pca", "1.0.0", sif_path=None)
-        result = get_model_sif_path(conn, "pca", "1.0.0")
-        conn.close()
-        assert result is None
+def test_catalog_record_carries_sif_path_and_gpu_flag(tmp_path):
+    rec = _register(tmp_path, 'apptainer:\n  sif_path: "/hpc/m.sif"\n  gpu_required: true\n')
+    assert (rec.sif_path, rec.gpu_required) == ("/hpc/m.sif", True)
+    assert rec.sif_degraded  # named by path: no derivation evidence (ADR 0002)
 
 
-def test_get_model_gpu_flag_true():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        state_root = Path(tmpdir)
-        init_asset_registry(state_root)
-        conn = get_asset_registry_connection(state_root)
-        _insert_model(conn, "totalvi", "1.0.0", gpu_required=1)
-        result = get_model_gpu_flag(conn, "totalvi", "1.0.0")
-        conn.close()
-        assert result is True
+def test_catalog_record_docker_only_has_no_sif_and_no_gpu(tmp_path):
+    rec = _register(tmp_path, "")
+    assert (rec.sif_path, rec.gpu_required, rec.sif_degraded) == (None, False, False)
 
 
-def test_get_model_gpu_flag_default_false():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        state_root = Path(tmpdir)
-        init_asset_registry(state_root)
-        conn = get_asset_registry_connection(state_root)
-        _insert_model(conn, "pca", "1.0.0", gpu_required=0)
-        result = get_model_gpu_flag(conn, "pca", "1.0.0")
-        conn.close()
-        assert result is False
+def test_bind_sif_records_a_sif_and_keeps_it_across_reregistration(tmp_path):
+    from multiverse.catalog.register import bind_sif
+    from multiverse.models_ingest import register_model_from_manifest
 
-
-def test_set_model_sif_path():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        state_root = Path(tmpdir)
-        init_asset_registry(state_root)
-        conn = get_asset_registry_connection(state_root)
-        _insert_model(conn, "pca", "1.0.0", sif_path=None)
-        conn.close()
-        updated = set_model_sif_path(
-            "pca", "1.0.0", "/hpc/pca-1.0.0.sif", state_root=state_root
-        )
-        assert updated is True
-        conn2 = get_asset_registry_connection(state_root)
-        assert get_model_sif_path(conn2, "pca", "1.0.0") == "/hpc/pca-1.0.0.sif"
-        conn2.close()
+    _register(tmp_path, "")
+    log = CatalogLog(tmp_path)
+    assert bind_sif(log, "m", "1.0.0", "/hpc/m-1.0.0.sif", degraded=True)
+    assert not bind_sif(log, "nope", "1.0.0", "/x.sif", degraded=True)
+    register_model_from_manifest(str(tmp_path / "store" / "models" / "m" / "model.yaml"),
+                                 state_root=tmp_path)
+    assert log.state().models[("m", "1.0.0")].sif_path == "/hpc/m-1.0.0.sif"

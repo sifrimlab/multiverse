@@ -26,7 +26,7 @@ def test_build_local_model_calls_docker_with_expected_path_and_tag(tmp_path):
     fake_logs = [{"stream": "Step 1/1\n"}]
     fake_client.images.build.return_value = (fake_image, fake_logs)
 
-    with patch("docker.from_env", return_value=fake_client):
+    with patch("multiverse.builder._docker_client_from_env", return_value=fake_client):
         build_local_model(manifest)
 
     call_kwargs = fake_client.images.build.call_args

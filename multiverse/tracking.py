@@ -242,7 +242,9 @@ def _resolve_mlflow_settings(
         or "default_experiment"
     )
     mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment(experiment_name)
+    from .mlflow_sdk import ensure_experiment
+
+    ensure_experiment(mlflow, experiment_name, tracking_uri)
     return mlflow, experiment_name, run_settings
 
 
@@ -266,12 +268,9 @@ def start_parent_mlflow_run(
 
     try:
         client = mlflow.tracking.MlflowClient()
-        experiment = mlflow.get_experiment_by_name(experiment_name)
-        experiment_id = (
-            experiment.experiment_id
-            if experiment is not None
-            else mlflow.create_experiment(experiment_name)
-        )
+        from .mlflow_sdk import ensure_experiment
+
+        experiment_id = ensure_experiment(mlflow, experiment_name)
         tags: Dict[str, str] = {"mlflow.runName": run_name}
         if isinstance(run_settings.get("mlflow_tags"), dict):
             tags.update(

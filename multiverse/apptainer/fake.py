@@ -17,6 +17,7 @@ from typing import Dict, List, Optional
 
 from ..docker_supervisor.client import ContainerInfo, ContainerState
 from ..docker_supervisor.errors import NoSuchContainerError
+from .images import parse_pinned
 
 
 def _iso(epoch: Optional[float]) -> Optional[str]:
@@ -82,6 +83,9 @@ class InMemoryApptainerEngine:
 
     name: str = "apptainer-in-memory"
     containers: Dict[str, _FakeContainer] = field(default_factory=dict)
+    forced_source_digest: Optional[str] = None
+    """Settable: pretend every SIF was pulled from this digest (forged
+    dual-digest mismatch tests)."""
 
     # ---- ContainerEngine surface ----
 
@@ -99,7 +103,12 @@ class InMemoryApptainerEngine:
         gpu_requested: bool = False,
     ) -> ContainerInfo:
         labels = dict(labels or {})
-        oci = labels.get("multiverse.image_digest")
+        pinned = parse_pinned(image)
+        oci = (
+            self.forced_source_digest
+            or (pinned[1] if pinned else None)
+            or labels.get("multiverse.image_digest")
+        )
         container_id = uuid.uuid4().hex
         container = _FakeContainer(
             container_id=container_id,

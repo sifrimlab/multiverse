@@ -54,6 +54,13 @@ CREATE TABLE IF NOT EXISTS runs (
     user_id               TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_state ON runs (primary_state);
+
+-- Runs the user hid (journal RUN_TOMBSTONED). A side table, so existing
+-- index files gain it on open without a schema-version bump.
+CREATE TABLE IF NOT EXISTS hidden_runs (
+    physical_attempt_id   TEXT PRIMARY KEY,
+    reason                TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_runs_logical ON runs (logical_run_id);
 
 CREATE TABLE IF NOT EXISTS run_projections (
@@ -233,6 +240,7 @@ class SqliteIndex:
         primary_state: Optional[str] = None,
         logical_run_id: Optional[str] = None,
         limit: Optional[int] = None,
+        include_hidden: bool = False,
     ) -> List[Dict[str, Any]]:
         """List run rows, optionally filtered, in submission order.
 
@@ -252,6 +260,8 @@ class SqliteIndex:
         if logical_run_id is not None:
             where.append("logical_run_id = ?")
             params.append(logical_run_id)
+        if not include_hidden:
+            where.append("physical_attempt_id NOT IN (SELECT physical_attempt_id FROM hidden_runs)")
         sql = "SELECT * FROM runs"
         if where:
             sql += " WHERE " + " AND ".join(where)
@@ -393,6 +403,15 @@ class SqliteIndex:
             self.conn.execute("DELETE FROM reservation_events")
             self.conn.execute("DELETE FROM run_projections")
             self.conn.execute("DELETE FROM runs")
+            self.conn.execute("DELETE FROM hidden_runs")
+
+    def hide_run(self, physical_attempt_id: str, reason: Optional[str] = None) -> None:
+        """Project a RUN_TOMBSTONED journal record (idempotent)."""
+        with self.conn:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO hidden_runs (physical_attempt_id, reason) VALUES (?, ?)",
+                (physical_attempt_id, reason),
+            )
 
     @contextmanager
     def cursor(self) -> Any:

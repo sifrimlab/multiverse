@@ -16,11 +16,17 @@ from .epoch_logger import (
     series_to_float_list,
 )
 from .io import (
+    ASSETS_DIR,
     INPUT_DATA_PATH,
     JOB_SPEC_PATH,
     OUTPUT_DIR,
     anndata_concatenate,
+    asset_path,
     build_model_config,
+    job_seeds,
+    load_checkpoint,
+    resume_from,
+    save_checkpoint,
     load_config,
     load_input_mudata,
     load_job_spec,
@@ -34,12 +40,18 @@ from .io import (
 from .logging import get_logger, setup_logging
 
 __all__ = [
+    "ASSETS_DIR",
     "INPUT_DATA_PATH",
     "JOB_SPEC_PATH",
     "OUTPUT_DIR",
     "EpochLogger",
     "ModelFactory",
     "anndata_concatenate",
+    "asset_path",
+    "job_seeds",
+    "load_checkpoint",
+    "resume_from",
+    "save_checkpoint",
     "build_model_config",
     "get_device",
     "get_logger",

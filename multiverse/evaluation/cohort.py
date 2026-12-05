@@ -575,8 +575,8 @@ def resolve_member_readiness(
     ``readiness_reason``.
 
     ``mvd_snapshots`` maps attempt_id → kernel snapshot dict.
-    ``completed_runs`` maps logical_run_id → {attempt_id, artifact_dir} from
-    :func:`multiverse.runner.resume.completed_logical_runs` — used to revalidate
+    ``completed_runs`` maps logical_run_id → {attempt_id, artifact_dir} of
+    completed (``ARTIFACT_SUCCESS``) runs — used to revalidate
     skipped members (Gap 4) and for logical-run fallback after refresh (Gap 5).
     """
     result = dict(member)

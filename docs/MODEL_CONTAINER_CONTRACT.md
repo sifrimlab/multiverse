@@ -2,16 +2,30 @@
 
 This reference defines the I/O contract that every model container must honour to be runnable under the multiverse orchestrator. It is the canonical specification; both the built-in models under `store/models/` and any third-party model image must conform to it.
 
-## Filesystem Boundary
+## Filesystem Boundary (contract v2)
+
+Declare `contract_version: 2.0.0` in `model.yaml`. The normative table is
+[`spec/SPEC-02-container-contract.md`](https://github.com/sifrimlab/multiverse/blob/main/spec/SPEC-02-container-contract.md);
+every built-in model targets it.
 
 | Path | Direction | Required | Description |
 |---|---|---|---|
-| `/input/data.h5mu` | read | yes | Dataset materialized by the orchestrator. For single-modality datasets the file still uses `MuData` with a single modality. |
-| `/output/job_spec.json` | read | yes | Per-job runtime instruction written by the orchestrator before the container starts. |
+| `/run/job_spec.json` | read-only | yes | Per-job runtime instruction (seeds, replicate index, assets, hyperparameters). An input, so it no longer lives under `/output`. |
+| `/input/eval/data.h5mu` | read-only | yes | Dataset materialized by the orchestrator (single-modality datasets are still `MuData`). |
+| `/input/assets/<name>` | read-only | when declared | Content-addressed pretrained weights or other assets listed under the job's `assets`; use `multiverse.worker.asset_path(name)`. |
 | `/output/embeddings.h5` | write | yes | HDF5 file containing exactly one top-level dataset named `latent`. |
-| `/output/metrics.json` | write | yes | JSON object with model-level metrics and (optionally) training history. |
-| `/output/umap.png` | write | yes | UMAP scatter of the latent space rendered by the container. |
-| `/output/run.log` | write | yes | Structured log (the `multiverse.worker.setup_container_logging` helper writes this for you). Honours `$MULTIVERSE_LOG_LEVEL`. |
+| `/output/telemetry.json` | write | no | Self-reported training telemetry — never a comparable result. |
+| `/output/metrics.json` | write | no | Accepted during contract 2.x as telemetry. |
+| `/output/umap.png` | write | no | UMAP scatter of the latent space. |
+| `/output/run.log` | write | recommended | Structured log (written by `multiverse.worker.setup_container_logging`). Honours `$MULTIVERSE_LOG_LEVEL`. |
+
+Read paths through `multiverse.worker` (`INPUT_DATA_PATH`, `JOB_SPEC_PATH`,
+`ASSETS_DIR`, `OUTPUT_DIR`), which resolve them from `MVR_*` environment
+variables; a container written that way runs unchanged under v1 and v2.
+
+**Contract v1** images (`/input/data.h5mu`, `/output/job_spec.json`) still run,
+but as *degraded*: strict mode refuses them and the bundle records
+`runtime_environment.contract.layout = "v1-compat"`.
 
 Model code must read no other host paths and write to no other host paths.
 

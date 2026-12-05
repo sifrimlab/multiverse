@@ -45,6 +45,11 @@ EVAL_STATUS_BAD_MANIFEST = "bad_manifest"
 EVAL_STATUS_OBS_MISMATCH = "obs_mismatch"
 EVAL_STATUS_UNSUPPORTED_DATASET = "unsupported_dataset"
 EVAL_STATUS_EVALUATION_FAILED = "evaluation_failed"
+EVAL_STATUS_SKIPPED = "skipped"
+"""The member was evaluable, but no scIB metric family applied — e.g. the
+dataset lacks a usable batch or cell-type label. Distinct from
+``evaluation_failed`` (an error): this is an expected N/A outcome whose
+``reason`` explains which metrics were skipped (issues #34 / #42)."""
 
 EVAL_STATUSES = frozenset(
     {
@@ -59,6 +64,7 @@ EVAL_STATUSES = frozenset(
         EVAL_STATUS_OBS_MISMATCH,
         EVAL_STATUS_UNSUPPORTED_DATASET,
         EVAL_STATUS_EVALUATION_FAILED,
+        EVAL_STATUS_SKIPPED,
     }
 )
 

@@ -39,8 +39,12 @@ from multiverse.mvd.runs import assert_projection_status_valid
 
 
 def test_kernel_exposes_exactly_seven_verbs() -> None:
-    """R2 acceptance — adding a verb requires a strategy edit."""
+    """R2 acceptance — adding a verb requires a strategy edit.
+
+    ``tombstone_run`` was added by APP-LAYER-REDESIGN §3.4 / ADR 0003.
+    """
     assert set(KERNEL_VERBS) == {
+        "tombstone_run",
         "submit_run",
         "cancel_run",
         "query_run",

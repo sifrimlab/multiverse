@@ -89,15 +89,24 @@ def test_build_docker_argv_force_appends_flag():
     assert argv_force[-1] == "--force"
 
 
+def test_build_host_argv_uses_same_evaluation_module():
+    cfg = Path("/out/.multiverse/eval_config.json")
+    argv = dr.build_host_argv(cfg, force=True)
+    assert argv[1:3] == ["-m", "multiverse.evaluate"]
+    assert argv[-1] == "--force"
+
+
 def test_launch_dir_is_writable_under_output_mount(tmp_path):
     """Per-member result files and evaluation_report.json are written under the
     launch dir, which must fall inside the rw output_dir mount so the container
     can write them back to the host."""
-    from multiverse.evaluation.result import (evaluations_dir, report_path)
+    from multiverse.evaluation.result import evaluations_dir, report_path
 
     out = tmp_path / "out"
     cohort = {"output_dir": str(out)}
-    members = [{"dataset_path_resolved": "/data/demo.h5mu", "artifact_dir": "/store/run1"}]
+    members = [
+        {"dataset_path_resolved": "/data/demo.h5mu", "artifact_dir": "/store/run1"}
+    ]
     cfg = out / ".multiverse" / "eval_config.json"
     mounts = {m.host_path: m for m in dr.build_mounts(cohort, members, cfg)}
 
@@ -232,6 +241,17 @@ def test_prepare_writes_filtered_config(tmp_path, monkeypatch):
     assert plan.argv[-2:] == ["--config_path", str(plan.config_path)]
 
 
+def test_prepare_host_uses_no_container_mounts(tmp_path, monkeypatch):
+    cpath = _write_cohort(tmp_path)
+    monkeypatch.setattr(
+        dr, "resolve_cohort_readiness", lambda c, **k: [_ready_member(tmp_path)]
+    )
+    plan = dr.prepare_evaluation(cpath, backend="host")
+    assert plan.backend == "host"
+    assert plan.mounts == []
+    assert plan.argv[1:3] == ["-m", "multiverse.evaluate"]
+
+
 def test_prepare_raises_when_no_ready_members(tmp_path, monkeypatch):
     cpath = _write_cohort(tmp_path)
     monkeypatch.setattr(
@@ -282,6 +302,26 @@ def test_run_cohort_evaluation_launches_and_returns_code(tmp_path, monkeypatch):
     code = dr.run_cohort_evaluation(cpath, skip_preflight=True)
     assert code == 0
     assert launched["argv"][:3] == ["docker", "run", "--rm"]
+
+
+def test_run_cohort_evaluation_host_fallback(tmp_path, monkeypatch):
+    cpath = _write_cohort(tmp_path)
+    monkeypatch.setattr(
+        dr, "resolve_cohort_readiness", lambda c, **k: [_ready_member(tmp_path)]
+    )
+    monkeypatch.setattr(dr, "preflight_host", lambda: None)
+    launched = {}
+
+    class _Completed:
+        returncode = 0
+
+    monkeypatch.setattr(
+        dr.subprocess,
+        "run",
+        lambda argv, *a, **k: launched.update(argv=argv) or _Completed(),
+    )
+    assert dr.run_cohort_evaluation(cpath, backend="host") == 0
+    assert launched["argv"][1:3] == ["-m", "multiverse.evaluate"]
 
 
 def _ready_member(tmp_path: Path):
@@ -346,13 +386,23 @@ def test_run_cohort_evaluation_no_build_uses_preflight(tmp_path, monkeypatch):
 def test_cli_evaluate_dispatches_ready_only(tmp_path, monkeypatch):
     calls = {}
 
-    def _fake(cohort_path, *, image, ready_members_only, force, auto_build, force_build):
+    def _fake(
+        cohort_path,
+        *,
+        image,
+        ready_members_only,
+        force,
+        auto_build,
+        force_build,
+        backend,
+    ):
         calls["cohort"] = cohort_path
         calls["image"] = image
         calls["ready"] = ready_members_only
         calls["force"] = force
         calls["auto_build"] = auto_build
         calls["force_build"] = force_build
+        calls["backend"] = backend
         return 0
 
     monkeypatch.setattr(dr, "run_cohort_evaluation", _fake)
@@ -364,12 +414,22 @@ def test_cli_evaluate_dispatches_ready_only(tmp_path, monkeypatch):
     assert calls["auto_build"] is True
     assert calls["force_build"] is False
     assert calls["force"] is False
+    assert calls["backend"] == "auto"
 
 
 def test_cli_evaluate_force_reeval_flag(tmp_path, monkeypatch):
     calls = {}
 
-    def _fake(cohort_path, *, image, ready_members_only, force, auto_build, force_build):
+    def _fake(
+        cohort_path,
+        *,
+        image,
+        ready_members_only,
+        force,
+        auto_build,
+        force_build,
+        backend,
+    ):
         calls["force"] = force
         return 0
 
@@ -381,7 +441,16 @@ def test_cli_evaluate_force_reeval_flag(tmp_path, monkeypatch):
 def test_cli_evaluate_all_members_flag(tmp_path, monkeypatch):
     calls = {}
 
-    def _fake(cohort_path, *, image, ready_members_only, force, auto_build, force_build):
+    def _fake(
+        cohort_path,
+        *,
+        image,
+        ready_members_only,
+        force,
+        auto_build,
+        force_build,
+        backend,
+    ):
         calls["ready"] = ready_members_only
         return 0
 
@@ -393,7 +462,16 @@ def test_cli_evaluate_all_members_flag(tmp_path, monkeypatch):
 def test_cli_evaluate_force_build_flag(tmp_path, monkeypatch):
     calls = {}
 
-    def _fake(cohort_path, *, image, ready_members_only, force, auto_build, force_build):
+    def _fake(
+        cohort_path,
+        *,
+        image,
+        ready_members_only,
+        force,
+        auto_build,
+        force_build,
+        backend,
+    ):
         calls["force_build"] = force_build
         calls["auto_build"] = auto_build
         return 0
@@ -407,7 +485,16 @@ def test_cli_evaluate_force_build_flag(tmp_path, monkeypatch):
 def test_cli_evaluate_no_build_flag(tmp_path, monkeypatch):
     calls = {}
 
-    def _fake(cohort_path, *, image, ready_members_only, force, auto_build, force_build):
+    def _fake(
+        cohort_path,
+        *,
+        image,
+        ready_members_only,
+        force,
+        auto_build,
+        force_build,
+        backend,
+    ):
         calls["auto_build"] = auto_build
         return 0
 
@@ -424,3 +511,48 @@ def test_cli_evaluate_surfaces_evaluation_error(tmp_path, monkeypatch, capsys):
     code = evaluate_main(["--cohort", str(tmp_path / "c.json")])
     assert code == 2
     assert "boom" in capsys.readouterr().err
+
+
+def test_build_mounts_binds_both_names_of_a_symlinked_directory(tmp_path):
+    """Real failure (VSC): the launch was recorded under /data/leuven/... (a
+    symlink) and the container only had /vsc-hard-mounts/...: writes failed."""
+    real = tmp_path / "real"
+    (real / "out").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
+    cohort = {"output_dir": str(alias / "out")}
+    cfg = alias / "out" / "eval_config.json"
+    mounts = {m.container_path: m for m in dr.build_mounts(cohort, [], cfg)}
+    assert set(mounts) == {str(alias / "out"), str(real / "out")}
+    assert all(m.host_path == str(real / "out") and m.mode == "rw" for m in mounts.values())
+
+
+def test_scib_neighbour_subsets_are_made_contiguous(monkeypatch):
+    """umap>=0.6 refuses strided knn_dists (leiden metric); see evaluate.py."""
+    import sys
+    import types
+    from dataclasses import dataclass
+
+    import numpy as np
+
+    @dataclass
+    class NeighborsResults:  # scib_metrics' shape: subset_neighbors slices
+        indices: np.ndarray
+        distances: np.ndarray
+
+        def subset_neighbors(self, n):
+            return self.__class__(indices=self.indices[:, :n], distances=self.distances[:, :n])
+
+    mod = types.ModuleType("scib_metrics.nearest_neighbors")
+    mod.NeighborsResults = NeighborsResults
+    monkeypatch.setitem(sys.modules, "scib_metrics", types.ModuleType("scib_metrics"))
+    monkeypatch.setitem(sys.modules, "scib_metrics.nearest_neighbors", mod)
+    from multiverse import evaluate
+
+    r = NeighborsResults(indices=np.zeros((5, 4), dtype=np.int64), distances=np.ones((5, 4), "f4"))
+    assert not r.subset_neighbors(2).distances.flags.c_contiguous
+    evaluate._contiguous_subset_neighbors()
+    evaluate._contiguous_subset_neighbors()  # idempotent: not wrapped twice
+    sub = r.subset_neighbors(2)
+    assert sub.distances.flags.c_contiguous and sub.indices.flags.c_contiguous
+    assert sub.distances.shape == (5, 2)

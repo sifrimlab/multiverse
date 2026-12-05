@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 import anndata as ad
 import h5py
@@ -22,6 +22,70 @@ INPUT_DATA_PATH = os.environ.get("MVR_INPUT_DATA_PATH", "/input/data.h5mu")
 JOB_SPEC_PATH = os.environ.get(
     "MVR_JOB_SPEC_PATH", os.path.join(OUTPUT_DIR, "job_spec.json")
 )
+# Contract v2 (SPEC-02): content-addressed assets, e.g. pretrained weights.
+ASSETS_DIR = os.environ.get("MVR_ASSETS_DIR", "/input/assets")
+
+
+def job_seeds(job_spec: Dict[str, Any]) -> Dict[str, int]:
+    """SPEC-01 seed table from a contract-v2 job spec, parsed exactly (erratum E1).
+
+    Use ``seeds["numpy"]``, ``seeds["torch"]``, ``seeds["python_random"]`` …
+    ``PYTHONHASHSEED`` is already applied by the executor before start-up.
+    """
+    from ..canonical import parse_seed_table
+
+    return parse_seed_table(job_spec["seeds"])
+
+
+CHECKPOINT_DIR = os.environ.get("MVR_CHECKPOINT_DIR", os.path.join(OUTPUT_DIR, "checkpoint"))
+
+
+def _checkpoint_dir() -> str:
+    return os.environ.get("MVR_CHECKPOINT_DIR", CHECKPOINT_DIR)
+
+
+def save_checkpoint(name: str, data: bytes) -> str:
+    """Atomically write checkpoint ``name`` (temp + fsync + rename).
+
+    Grace periods before preemption vary and can be zero, so a checkpoint is
+    either the previous complete one or the new complete one — never torn.
+    """
+    if "/" in name or name.startswith("."):
+        raise ValueError(f"invalid checkpoint name {name!r}")
+    os.makedirs(_checkpoint_dir(), exist_ok=True)
+    final = os.path.join(_checkpoint_dir(), name)
+    tmp = f"{final}.tmp.{os.getpid()}"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, final)
+    return final
+
+
+def load_checkpoint(name: str) -> Optional[bytes]:
+    path = os.path.join(_checkpoint_dir(), name)
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def resume_from(job_spec: Dict[str, Any]) -> Optional[str]:
+    """Attempt id this run resumes from (checkpoints seeded), or None."""
+    return (job_spec.get("resume") or {}).get("from_attempt")
+
+
+def asset_path(name: str) -> str:
+    """Path of asset ``name`` (contract v2). Raises if the job declared none."""
+    path = os.path.join(ASSETS_DIR, name)
+    if not os.path.exists(path):
+        raise FileNotFoundError(
+            f"asset {name!r} not mounted; declare it under the job's `assets` "
+            "in the run manifest (contract v2)"
+        )
+    return path
 
 
 def setup_container_logging(output_dir: str = OUTPUT_DIR) -> None:
@@ -91,7 +155,7 @@ def save_umap(
         tmp = ad.AnnData(obs=obs.copy())
         tmp.obsm["X_latent"] = np.asarray(latent, dtype=np.float32)
 
-        sc.pp.neighbors(tmp, use_rep="X_latent", random_state=random_state)
+        neighbors_with_fallback(sc, tmp, use_rep="X_latent", random_state=random_state)
         sc.tl.umap(tmp, random_state=random_state)
 
         effective_color = color_key if color_key and color_key in tmp.obs else None
@@ -327,3 +391,19 @@ def preprocess_mudata(
     mdata.var_names_make_unique()
     logger.info("Preprocessing completed.")
     return mdata
+
+
+def neighbors_with_fallback(sc, adata, **kw) -> None:
+    """``sc.pp.neighbors``, falling back to exact kNN (``transformer="sklearn"``)
+    when the approximate backend returns a sparse *array* that this scanpy
+    cannot read (scanpy 1.10/1.11 call ``.getnnz`` on it; newer pynndescent
+    returns ``csr_array``, which has none). Seen on every model image built
+    from a fresh environment. Affects the UMAP plot only, not the latent."""
+    try:
+        sc.pp.neighbors(adata, **kw)
+    except AttributeError as exc:
+        if "getnnz" not in str(exc):
+            raise
+        logger.warning("scanpy cannot read the approximate kNN graph (%s); "
+                       "using exact kNN (transformer='sklearn') for the UMAP", exc)
+        sc.pp.neighbors(adata, transformer="sklearn", **kw)

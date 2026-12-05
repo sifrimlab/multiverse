@@ -1,28 +1,27 @@
-"""Apptainer (Singularity) backend (STRATEGY M2).
+"""Apptainer execution as a ContainerEngine (APPTAINER-ROLLOUT-PLAN-v2).
 
-Implements :class:`multiverse.docker_supervisor.client.ContainerEngine`
-against the Apptainer CLI. Two adapters:
+* :class:`LocalApptainerEngine` — bare local Apptainer, the reproducibility
+  reference implementation.
+* :class:`InMemoryApptainerEngine` — deterministic fake for tests.
+* :func:`materialize_sif` — SIF from a pinned OCI digest (ADR 0002).
 
-* :class:`RealApptainerEngine` — subprocess-driven; spawns ``apptainer
-  exec`` and tracks the child PID. Sidecar JSON records ``labels`` and
-  liveness so the supervisor's label-based reconciliation still works.
-* :class:`InMemoryApptainerEngine` — deterministic fake for tests,
-  mirroring the shape of ``InMemoryContainerEngine``.
-
-The Apptainer-specific image-acquisition logic (``apptainer pull`` for
-OCI refs, SIF passthrough for local files) lives in :mod:`.images`.
+This package MUST NOT import ``multiverse.mvd``; it is wired in only at the
+composition root (``multiverse.app.compose``).
 """
 
 from __future__ import annotations
 
-from .engine import RealApptainerEngine
+from .engine import LocalApptainerEngine
 from .fake import InMemoryApptainerEngine
-from .images import ApptainerImageRef, classify_image_ref, compute_sif_digest
+from .images import SifRef, compute_sif_digest, materialize_sif
+from .registry import RunEntry, RunRegistry
 
 __all__ = [
-    "ApptainerImageRef",
     "InMemoryApptainerEngine",
-    "RealApptainerEngine",
-    "classify_image_ref",
+    "LocalApptainerEngine",
+    "RunEntry",
+    "RunRegistry",
+    "SifRef",
     "compute_sif_digest",
+    "materialize_sif",
 ]

@@ -1,4 +1,12 @@
-"""Production ``MvdDockerExecutor`` (STRATEGY v2 §4).
+"""Production ``MvdContainerExecutor`` (STRATEGY v2 §4).
+
+Historically named ``MvdDockerExecutor``, but the executor is
+engine-agnostic: it drives any :class:`~multiverse.docker_supervisor.client.ContainerEngine`
+(Docker or Apptainer) through the same admission → launch → poll →
+evaluate → promote path, and already builds the Apptainer dual-digest
+identity when the engine exposes ``sif_digest_for``. It is now spelled
+``MvdContainerExecutor``; ``MvdDockerExecutor`` remains a backward-compatible
+alias (PLAN v2 Phase 0).
 
 Composes the safer architecture into a single ``RunExecutor`` that the
 kernel can drive:
@@ -27,10 +35,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from ..version import PLATFORM_VERSION, git_commit
+from ..contract.layout import Layout, contract_env, model_run_layout
 from ..contract import job_spec_payload, write_job_spec
 from ..artifact import (ArtifactManifest, BootContext, ImageIdentity,
                         ModelOutputContract, ProducedAt, ProducedBy,
@@ -53,7 +64,7 @@ mounted workspace by itself); tests use it to synthesize outputs."""
 
 
 @dataclass
-class MvdDockerExecutor:
+class MvdContainerExecutor:
     """``RunExecutor`` that drives one run end-to-end through the safer
     architecture.
 
@@ -69,8 +80,8 @@ class MvdDockerExecutor:
     supervisor: DockerSupervisor
     broker: ResourceBroker
     state_root: Path
-    mvd_version: str = "0.1.0-mvd"
-    git_commit: Optional[str] = None
+    mvd_version: str = PLATFORM_VERSION
+    git_commit: Optional[str] = field(default_factory=git_commit)
     poll_interval_seconds: float = 1.0
     max_poll_iterations: int = 86400
     producer_hook: Optional[ProducerHook] = None
@@ -161,11 +172,11 @@ class MvdDockerExecutor:
             # ---- 2. WORKSPACE ----
             workspace = self.store.workspaces / record.physical_attempt_id
             workspace.mkdir(parents=True, exist_ok=True)
-            # Model images may run as container-specific UIDs. This directory
-            # is per-attempt scratch owned by mvd, so make the bind mount
-            # writable before launch instead of requiring every image to run as
-            # the host user.
-            workspace.chmod(0o777)
+            # Docker images may run as container-specific UIDs, so the per-attempt
+            # scratch dir must be world-writable. Apptainer runs as the invoking
+            # user, so it never needs (and shared HPC filesystems may forbid) 0777.
+            if not getattr(self.supervisor.engine, "name", "").startswith("apptainer"):
+                workspace.chmod(0o777)
             record.workspace_dir = str(workspace)
             run_logger, orch_handler = self._open_run_logger(
                 workspace, record.physical_attempt_id
@@ -180,7 +191,16 @@ class MvdDockerExecutor:
                 identity.kind.value,
                 spec.dataset_slug,
             )
-            self._write_job_spec(spec, workspace)
+            run_dir = self.state_root / "run" / record.physical_attempt_id
+            layout = spec.layout(workspace, run_dir)
+            if layout.major >= 2:
+                ckpt = run_dir / "checkpoint"
+                prev = (self.state_root / "run" / spec.resume_from_attempt / "checkpoint"
+                        if spec.resume_from_attempt else None)
+                if prev is not None and prev.is_dir() and not ckpt.exists():
+                    shutil.copytree(prev, ckpt)  # resume: seed from the failed attempt
+                ckpt.mkdir(parents=True, exist_ok=True)
+            self._write_job_spec(spec, layout)
 
             # ---- 3. CONTAINER LAUNCH ----
             launch = self.supervisor.launch(
@@ -192,7 +212,7 @@ class MvdDockerExecutor:
                 image=spec.model_image,
                 command=spec.container_command,
                 env=spec.container_env,
-                volumes=spec.container_volumes(workspace),
+                volumes=layout.volumes,
                 mem_limit=spec.mem_limit,
                 name=f"mvd-{record.physical_attempt_id[:8]}",
                 entrypoint=spec.container_entrypoint,
@@ -238,6 +258,25 @@ class MvdDockerExecutor:
                 return
 
             run_logger.info("container exited cleanly (exit_code=0)")
+
+            # ---- 4a. DUAL-DIGEST (before any success state) ----
+            # Checked while still RUNNING so a violation is a clean FAILED,
+            # never a crash out of PROMOTING (PLAN v2 §6.2 negative row).
+            runtime_identity = self._compose_runtime_identity(
+                source=identity, container_id=launch.container_id
+            )
+            if identity.kind.value in {"registry_digest", "build_context_hash"}:
+                try:
+                    verify_runtime_identity_matches_source(identity, runtime_identity)
+                except ValueError as exc:
+                    run_logger.error("dual-digest invariant violation: %s", exc)
+                    await kernel.transition(
+                        record.physical_attempt_id,
+                        to_state=PrimaryState.FAILED,
+                        reason=f"dual-digest invariant violation: {exc}",
+                    )
+                    return
+
             await kernel.transition(
                 record.physical_attempt_id, to_state=PrimaryState.TRAINING_SUCCEEDED
             )
@@ -247,12 +286,14 @@ class MvdDockerExecutor:
                 record.physical_attempt_id, to_state=PrimaryState.EVALUATING
             )
 
+            if layout.major >= 2:
+                # The bundle carries the spec it ran with (provenance); the
+                # container never saw a writable copy.
+                shutil.copyfile(layout.job_spec_host, workspace / "job_spec.json")
+
             # ---- 6. PROMOTION SAGA ----
             await kernel.transition(
                 record.physical_attempt_id, to_state=PrimaryState.PROMOTING
-            )
-            runtime_identity = self._compose_runtime_identity(
-                source=identity, container_id=launch.container_id
             )
             try:
                 manifest = self._compose_manifest(
@@ -261,6 +302,12 @@ class MvdDockerExecutor:
                     logical_run_id,
                     record,
                     runtime_identity=runtime_identity,
+                    runtime_environment={
+                        **self._runtime_environment(spec, launch.container_id),
+                        "contract": {"version": spec.contract_version, "layout": layout.name,
+                                     **({"status": spec.contract_status}
+                                        if spec.contract_status else {})},
+                    },
                 )
             except ValueError as exc:
                 await kernel.transition(
@@ -270,6 +317,13 @@ class MvdDockerExecutor:
                 )
                 return
             target_artifact_dir = self.store.artifacts / spec.artifact_dir_name
+            if spec.bundle_per_attempt:
+                # One job, many attempts (re-runs, re-draws): bundles stay
+                # immutable and grouped under the job's deterministic name.
+                target_artifact_dir = (
+                    target_artifact_dir / f"attempt-{record.physical_attempt_id[:12]}"
+                )
+                target_artifact_dir.parent.mkdir(parents=True, exist_ok=True)
             saga = PromotionSaga(
                 journal=self.journal,
                 layout=self.store,
@@ -463,12 +517,12 @@ class MvdDockerExecutor:
             reason=reason,
         )
 
-    def _write_job_spec(self, spec: "_ExecutorJobSpec", workspace: Path) -> None:
-        """Write ``job_spec.json`` into the workspace before launch.
+    def _write_job_spec(self, spec: "_ExecutorJobSpec", layout: Layout) -> None:
+        """Write the job spec where the layout says, before launch.
 
-        The workspace is bound to ``/output``, so the container reads the
-        spec at ``/output/job_spec.json`` — the orchestrator writes it, never
-        the container (container contract).
+        v1: ``<workspace>/job_spec.json`` (seen as ``/output/job_spec.json``).
+        v2: ``<state>/run/<attempt>/job_spec.json``, bound read-only at
+        ``/run/job_spec.json`` (SPEC-02 §3) — it is an input, not an output.
         """
         payload = job_spec_payload(
             model_name=spec.model_slug,
@@ -479,8 +533,21 @@ class MvdDockerExecutor:
             batch_key=spec.batch_key,
             cell_type_key=spec.cell_type_key,
             preprocessing=dict(spec.preprocessing) if spec.preprocessing else None,
+            dataset_path_in_container=layout.env["MVR_INPUT_DATA_PATH"],
         )
-        write_job_spec(workspace / "job_spec.json", payload)
+        if layout.major >= 2:
+            payload.update(
+                contract_version=spec.contract_version,
+                replicate_index=int(spec.spec01.get("replicate_index", 0)),
+                seeds=dict(spec.spec01.get("seeds") or {}),
+                assets=[{"name": n, "digest": a["digest"]} for n, a in sorted(spec.assets.items())],
+            )
+            if spec.spec01.get("spec01_job_id"):
+                payload["job_id"] = spec.spec01["spec01_job_id"]
+            if spec.resume_from_attempt:
+                payload["resume"] = {"from_attempt": spec.resume_from_attempt}
+        layout.job_spec_host.parent.mkdir(parents=True, exist_ok=True)
+        write_job_spec(layout.job_spec_host, payload)
 
     def _compose_manifest(
         self,
@@ -489,6 +556,7 @@ class MvdDockerExecutor:
         logical_run_id: str,
         record: RunRecord,
         runtime_identity: Optional[ImageIdentity] = None,
+        runtime_environment: Optional[Dict[str, Any]] = None,
     ) -> ArtifactManifest:
         """Assemble the artifact manifest, enforcing the dual-digest invariant.
 
@@ -501,7 +569,11 @@ class MvdDockerExecutor:
         Raises:
             ValueError: If the runtime identity does not match its source.
         """
-        verify_runtime_identity_matches_source(identity, runtime_identity)
+        if identity.kind.value in {"registry_digest", "build_context_hash"}:
+            # The manifest claims a content-addressed source: the runtime SIF
+            # must prove derivation from it. A degraded (unpinned) source has
+            # nothing to verify against; its runtime identity is only recorded.
+            verify_runtime_identity_matches_source(identity, runtime_identity)
         return ArtifactManifest(
             logical_run_id=logical_run_id,
             physical_attempt_id=record.physical_attempt_id,
@@ -519,7 +591,24 @@ class MvdDockerExecutor:
             artifacts=[],
             owner_token=record.physical_attempt_id,
             runtime_image_identity=runtime_identity,
+            runtime_environment=runtime_environment,
         )
+
+    def _runtime_environment(
+        self, spec: "_ExecutorJobSpec", container_id: str
+    ) -> Dict[str, Any]:
+        """Host fingerprint + whatever the engine says it enforced (§8.2, D8)."""
+        from ..fingerprint import host_fingerprint
+
+        engine = self.supervisor.engine
+        env: Dict[str, Any] = {
+            "engine": getattr(engine, "name", "unknown"),
+            "hardware": host_fingerprint(gpu_requested=spec.gpu_requested),
+        }
+        facts = getattr(engine, "runtime_environment_for", None)
+        if callable(facts):
+            env.update(facts(container_id))
+        return env
 
     def _compose_runtime_identity(
         self,
@@ -540,11 +629,17 @@ class MvdDockerExecutor:
         sif = sif_lookup(container_id)
         if not sif:
             return None
-        # Use the source digest as built_from when the source is itself a
-        # content-addressed identity; otherwise built_from stays None and
-        # `is_strict_acceptable` will reject the result under strict mode.
+        # built_from is the source digest the engine *witnessed* materializing
+        # the SIF from, so the dual-digest check compares two independent facts
+        # (what the manifest claims vs what was pulled). Engines that cannot
+        # report it fall back to the claimed source (legacy behaviour). A SIF
+        # with no derivation evidence keeps built_from=None: recorded, never
+        # strict-acceptable.
         built_from: Optional[str] = None
-        if source.kind.value in {"registry_digest", "build_context_hash"}:
+        witness = getattr(engine, "source_oci_digest_for", None)
+        if callable(witness):
+            built_from = witness(container_id)
+        elif source.kind.value in {"registry_digest", "build_context_hash"}:
             built_from = source.value
         built_by = (
             "apptainer-pull-runtime"
@@ -557,6 +652,12 @@ class MvdDockerExecutor:
 # Sentinel returned by ``_wait_for_exit`` when execution was diverted to
 # the cancel branch — distinct from any natural-exit dict.
 _CANCELLED = object()
+
+
+# Backward-compatible alias (PLAN v2 Phase 0). The executor was renamed to
+# ``MvdContainerExecutor`` once it became engine-agnostic; existing call sites
+# and wiring that import ``MvdDockerExecutor`` keep working unchanged.
+MvdDockerExecutor = MvdContainerExecutor
 
 
 # ---------------------------------------------------------------------------
@@ -600,6 +701,12 @@ class _ExecutorJobSpec:
     validators: ValidationLevel
     seed: Optional[int]
     env_extra: Dict[str, str] = field(default_factory=dict)
+    # Contract v2 / SPEC-01 (absent on legacy submissions):
+    assets: Dict[str, Dict[str, str]] = field(default_factory=dict)  # name -> {path, digest}
+    spec01: Dict[str, Any] = field(default_factory=dict)  # job_id, replicate_index, seeds
+    bundle_per_attempt: bool = False
+    contract_status: Optional[str] = None
+    resume_from_attempt: Optional[str] = None
 
     @classmethod
     def from_options(
@@ -698,28 +805,49 @@ class _ExecutorJobSpec:
             validators=validators,
             seed=(int(options["seed"]) if options.get("seed") is not None else None),
             env_extra=env_extra,
+            assets={str(k): {"path": str(v["path"]), "digest": str(v["digest"])}
+                    for k, v in dict(options.get("assets") or {}).items()},
+            spec01={k: options[k] for k in ("spec01_job_id", "replicate_index", "seeds")
+                    if k in options},
+            bundle_per_attempt=bool(options.get("bundle_per_attempt", False)),
+            contract_status=options.get("contract_status"),
+            resume_from_attempt=options.get("resume_from_attempt"),
         )
 
     @property
     def container_env(self) -> Dict[str, str]:
-        base = {
-            "MVR_INPUT_DATA_PATH": "/input/data.h5mu",
-            "MVR_OUTPUT_DIR": "/output",
-            "MVR_JOB_SPEC_PATH": "/output/job_spec.json",
-        }
+        base = contract_env(self.contract_version)
         # Forward the host log level so the worker SDK (run.log) matches the
         # orchestrator's verbosity without a separate knob.
         host_level = os.environ.get("MULTIVERSE_LOG_LEVEL")
         if host_level:
             base["MULTIVERSE_LOG_LEVEL"] = str(host_level)
         base.update(self.env_extra)
+        # Ambient-environment normalization (architecture §4, PLAN v2 §5.3).
+        # Applied last: the executor, not model config, owns these.
+        # PYTHONHASHSEED: the v2 planner supplies the SPEC-01 derived value via
+        # env_extra; legacy (v1) submissions fall back to the run seed.
+        base.update(
+            TZ="UTC",
+            LC_ALL="C.UTF-8",
+            PYTHONHASHSEED=self.env_extra.get(
+                "PYTHONHASHSEED", str((self.seed or 0) % 2**32)
+            ),
+        )
         return base
 
-    def container_volumes(self, workspace: Path) -> Dict[str, str]:
-        return {
-            str(Path(self.dataset_path).expanduser().resolve()): "/input/data.h5mu",
-            str(workspace.resolve()): "/output",
-        }
+    def layout(self, workspace: Path, run_dir: Path) -> Layout:
+        """SPEC-02 mounts for this job (v1 layout for contract major 1)."""
+        return model_run_layout(
+            contract_version=self.contract_version,
+            dataset_path=Path(self.dataset_path),
+            workspace=workspace,
+            run_dir=run_dir,
+            assets={n: Path(a["path"]) for n, a in self.assets.items()},
+        )
+
+    def container_volumes(self, workspace: Path, run_dir: Optional[Path] = None) -> Dict[str, Any]:
+        return self.layout(workspace, run_dir or workspace.parent / f"{workspace.name}.run").volumes
 
 
 def _resolve_identity_from_options(spec: _ExecutorJobSpec) -> ImageIdentity:

@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use multiverse, please cite the exact version you ran (it is recorded in every bundle's produced_by.mvd_version)."
+title: "multiverse: a reproducible benchmarking platform"
+type: software
+authors:
+  - family-names: Chakrabarti
+    given-names: Saptarshi
+repository-code: "https://github.com/sifrimlab/multiverse"
+version: 0.2.0
+date-released: 2026-11-03

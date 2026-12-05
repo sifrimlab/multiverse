@@ -12,7 +12,6 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .logging_utils import get_logger
-from .registry_db import MODELS_DIR, get_db_connection, init_db
 
 logger = get_logger(__name__)
 
@@ -95,6 +94,9 @@ class ModelManifest(BaseModel):
     version: str
     description: Optional[str] = None
     contract_version: str = "1.0.0"
+    # ADR 0004 Q2: images built against a not-yet-frozen contract say so, so
+    # every affected image can be found if the path table changes.
+    contract_status: Optional[Literal["v2-provisional", "v2-frozen"]] = None
     supported_omics: List[str] = Field(min_length=1)
     runtime: Optional[RuntimeSpec] = None
     apptainer: Optional[ApptainerSpec] = None
@@ -149,7 +151,24 @@ def resolve_model_manifest_path(
         return Path(manifest_path).resolve()
     if not slug:
         raise ValueError("Either manifest_path or slug must be provided.")
-    return (Path(MODELS_DIR) / slug / "model.yaml").resolve()
+    # Prefer the runtime state store (user-registered/overridden manifests),
+    # then fall back to the shipped source store in the repo/package. Without
+    # the fallback, a slug lookup fails whenever $MULTIVERSE_STATE_DIR points
+    # outside the checkout, since built-in manifests live only in the repo
+    # store (issue #39).
+    from .state_paths import builtin_models_dir
+
+    from .state_paths import resolve_state_root
+
+    state_candidate = (resolve_state_root() / "store" / "models" / slug / "model.yaml").resolve()
+    if state_candidate.is_file():
+        return state_candidate
+    builtin_candidate = (builtin_models_dir() / slug / "model.yaml").resolve()
+    if builtin_candidate.is_file():
+        return builtin_candidate
+    # Neither store has it; return the state-store path so a genuinely-unknown
+    # slug reports the conventional location in the not-found error.
+    return state_candidate
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -186,7 +205,10 @@ def register_model_from_manifest(
     allow_elevated: bool = False,
     state_root: Optional["Path"] = None,
 ) -> Dict[str, Any]:
-    """Register a model manifest into SQLite.
+    """Register a model manifest into the catalog (``model_registered``).
+
+    Appends nothing when the catalog already matches; a SIF or image digest
+    recorded later by ``build-sif`` survives re-registration.
 
     STRATEGY v2 §8: every model registration now goes through the
     hardening pipeline. Path-escaping ``raw_files`` entries are refused
@@ -196,7 +218,7 @@ def register_model_from_manifest(
     raises :class:`multiverse.registration.PrivilegedRegistrationError`.
     """
     manifest_file = Path(manifest_path).resolve()
-    # Activate hardening before any SQLite work.
+    # Activate hardening before the catalog is touched.
     from .registration import audit_docker_flags, validate_paths_in_mapping
     from .registration.errors import PrivilegedRegistrationError
 
@@ -216,122 +238,27 @@ def register_model_from_manifest(
     manifest_hash = _compute_file_sha256(manifest_file)
     model_slug = _sanitize_slug(manifest_file.parent.name)
 
-    init_db()
-    conn = get_db_connection()
-    conn.row_factory = None
-    cursor = conn.cursor()
-    # Apptainer-only models have no Docker image. The legacy registry_db schema
-    # still constrains docker_image NOT NULL, so write "" there; the canonical
-    # asset_registry schema is relaxed and stores NULL (see below).
+    from .catalog import CatalogLog
+    from .catalog.register import model_record, register_model
+    from .state_paths import resolve_state_root
+
+    log = CatalogLog(Path(state_root) if state_root is not None else resolve_state_root())
+    action = register_model(log, model_record(manifest, manifest_file=manifest_file,
+                                              manifest_hash=manifest_hash, slug=model_slug))
     docker_image = manifest.runtime.image if manifest.runtime else ""
-    docker_image_canonical = manifest.runtime.image if manifest.runtime else None
-
-    existing = cursor.execute(
-        """
-        SELECT manifest_hash
-        FROM models
-        WHERE slug = ? AND version = ?
-        LIMIT 1
-        """,
-        (model_slug, manifest.version),
-    ).fetchone()
-    legacy_unchanged = bool(existing and existing[0] == manifest_hash)
-
-    # The legacy registry_db write is skippable when nothing changed; the
-    # asset_registry upsert below always runs because that DB (the canonical
-    # one) may be missing the row even when the legacy DB is unchanged.
-    if not legacy_unchanged:
-        cursor.execute(
-            """
-            INSERT OR REPLACE INTO models
-            (slug, version, name, docker_image, image_digest, supported_omics, manifest_path, manifest_hash, hyperparameters_schema, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                model_slug,
-                manifest.version,
-                manifest.name,
-                docker_image,
-                None,
-                json.dumps(manifest.supported_omics),
-                str(manifest_file),
-                manifest_hash,
-                manifest.hyperparameters_schema,
-                "ACTIVE",
-            ),
-        )
-        conn.commit()
-    else:
-        # Even when the manifest hash is unchanged, the row may have been
-        # soft-deleted (status='INACTIVE') by a prior delete. Re-registration
-        # must reactivate it, otherwise the GUI (which reads the legacy DB)
-        # keeps hiding a model the user just re-added (issue #29).
-        cursor.execute(
-            "UPDATE models SET status = 'ACTIVE' WHERE slug = ? AND version = ?",
-            (model_slug, manifest.version),
-        )
-        conn.commit()
-    conn.close()
-
-    # Always upsert into asset_registry (canonical writer per G6). Use an
-    # UPSERT with COALESCE so a sif_path/image_digest already recorded by
-    # ``build-sif``/``--set-sif-path`` is preserved when the manifest does not
-    # itself carry one.
-    from .asset_registry import (get_asset_registry_connection,
-                                 init_asset_registry)
-
-    init_asset_registry(state_root)
-    ar_conn = get_asset_registry_connection(state_root)
-    ar_cursor = ar_conn.cursor()
-    sif_path = manifest.apptainer.sif_path if manifest.apptainer else None
-    gpu_required = 1 if (manifest.apptainer and manifest.apptainer.gpu_required) else 0
-    ar_cursor.execute(
-        """
-        INSERT INTO models
-        (slug, version, name, docker_image, image_digest, supported_omics, manifest_path, manifest_hash, hyperparameters_schema, status, sif_path, gpu_required)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(slug, version) DO UPDATE SET
-            name=excluded.name,
-            docker_image=excluded.docker_image,
-            supported_omics=excluded.supported_omics,
-            manifest_path=excluded.manifest_path,
-            manifest_hash=excluded.manifest_hash,
-            hyperparameters_schema=excluded.hyperparameters_schema,
-            status=excluded.status,
-            gpu_required=excluded.gpu_required,
-            sif_path=COALESCE(excluded.sif_path, models.sif_path),
-            image_digest=COALESCE(excluded.image_digest, models.image_digest)
-        """,
-        (
-            model_slug,
-            manifest.version,
-            manifest.name,
-            docker_image_canonical,
-            None,
-            json.dumps(manifest.supported_omics),
-            str(manifest_file),
-            manifest_hash,
-            manifest.hyperparameters_schema,
-            "ACTIVE",
-            sif_path,
-            gpu_required,
-        ),
-    )
-    ar_conn.commit()
-    ar_conn.close()
 
     if build:
         from .builder import build_local_model
 
         build_local_model(manifest)
 
-    if legacy_unchanged:
+    if action == "noop":
         return {
             "action": "noop",
             "slug": model_slug,
             "version": manifest.version,
             "docker_image": docker_image,
-            "message": "Model manifest unchanged; asset registry reconciled.",
+            "message": "Model manifest unchanged; catalog already up to date.",
         }
     return {
         "action": "inserted_or_updated",

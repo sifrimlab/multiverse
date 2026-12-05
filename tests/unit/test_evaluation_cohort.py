@@ -708,40 +708,17 @@ def test_update_cohort_submitted_logs_warning_when_no_members_matched(tmp_path, 
 
 
 # ---------------------------------------------------------------------------
-# Gap 3: SubmittedRun carries logical_run_id from source
+# Gap 3: submitted runs carry logical_run_id from source
 # ---------------------------------------------------------------------------
 
 
-def test_submitted_run_to_dict_includes_logical_run_id():
-    from multiverse.runner.mvd_inprocess import SubmittedRun
-
-    sr = SubmittedRun(
-        attempt_id="atmp-abc",
-        job_name="pbmc_scvi",
-        dataset="pbmc",
-        model="scvi",
-        logical_run_id="lrid-xyz",
-    )
-    d = sr.to_dict()
-    assert d["logical_run_id"] == "lrid-xyz"
-    assert d["attempt_id"] == "atmp-abc"
-
-
-def test_submitted_run_logical_run_id_defaults_to_empty():
-    from multiverse.runner.mvd_inprocess import SubmittedRun
-
-    sr = SubmittedRun(attempt_id="a", job_name="j", dataset="d", model="m")
-    assert sr.logical_run_id == ""
-    assert sr.to_dict()["logical_run_id"] == ""
-
-
 def test_update_cohort_prefers_source_logical_run_id_over_gui_fallback(tmp_path):
-    """logical_run_id carried in SubmittedRun.to_dict() is used without GUI zip-order."""
+    """logical_run_id carried in the submitted-run record is used without GUI zip-order."""
     job = _job("pbmc", "scvi", logical_run_id="lrid-source")
     launch_id, _ = _write_fake_cohort(tmp_path, [job])
 
-    # submitted_runs dict comes from SubmittedRun.to_dict() which now includes
-    # logical_run_id from the source — no member_id provided.
+    # The submitted-run record carries logical_run_id from the source — no
+    # member_id provided.
     submitted_runs = [
         {
             "attempt_id": "atmp-src",
@@ -749,7 +726,7 @@ def test_update_cohort_prefers_source_logical_run_id_over_gui_fallback(tmp_path)
             "dataset": "pbmc",
             "model": "scvi",
             "member_id": "",
-            "logical_run_id": "lrid-source",  # carried by SubmittedRun
+            "logical_run_id": "lrid-source",  # carried from the source
         }
     ]
     update_cohort_submitted(
@@ -798,37 +775,24 @@ def test_write_launch_cohort_logs_warning_on_failure(tmp_path, caplog):
             wc(output_dir=tmp_path, launch_id=launch_id, cohort=cohort)
 
 
-def test_write_launch_cohort_gui_wrapper_logs_and_warns(tmp_path, caplog, monkeypatch):
-    """_write_launch_cohort() emits both a log record and st.warning on failure."""
+def test_gui_launch_record_failure_logs_and_never_undoes_submission(
+        tmp_path, caplog, monkeypatch):
+    """GUI v2: a failed cohort write is logged and surfaced, the submit stands."""
     import logging
 
-    warnings_shown = []
+    from multiverse.app.gui_api import Gui
+    from multiverse.app.manifest import parse
+    from multiverse.app.plan import EmptyCatalog, build_plan
 
-    # Patch st.warning so we can intercept without a running Streamlit session.
-    import multiverse.gui as gui_mod
-    monkeypatch.setattr(gui_mod.st, "warning", lambda msg: warnings_shown.append(msg))
-
-    # Patch cohort write to fail after launch_id is created.
-    monkeypatch.setattr(
-        "multiverse.evaluation.cohort.write_cohort",
-        lambda **kw: (_ for _ in ()).throw(OSError("no space left")),
-    )
-
-    with caplog.at_level(logging.WARNING, logger="multiverse.gui"):
-        result = gui_mod._write_launch_cohort(
-            output_path=tmp_path,
-            manifest_file=Path("/tmp/m.yaml"),
-            manifest_text="globals:\n  experiment_name: test\n",
-            manifest_hash=MANIFEST_HASH,
-            experiment_name="test",
-            seed=SEED,
-            backend=BACKEND,
-            pending_jobs=[_job()],
-        )
-
-    assert result == "", "should return empty string on failure"
-    assert warnings_shown, "st.warning should have been called"
-    assert any("no space left" in w for w in warnings_shown)
+    plan = build_plan(parse({"schema_version": 2, "experiment": "e", "jobs": [
+        {"dataset": {"slug": "d", "path": "/d", "n_obs": 4},
+         "model": {"slug": "m", "image": "i"}}]}).manifest, EmptyCatalog())
+    monkeypatch.setattr("multiverse.app.evaluation.record_launch",
+                        lambda *a, **k: (_ for _ in ()).throw(OSError("no space left")))
+    gui = Gui(tmp_path)
+    with caplog.at_level(logging.WARNING, logger="multiverse.app.gui_api"):
+        assert gui._record_launch(plan, "text", ["att1"]) is None
+    assert "no space left" in gui.last_launch_error
     assert any("cohort write failed" in r.message for r in caplog.records)
 
 

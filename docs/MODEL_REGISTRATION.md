@@ -4,13 +4,13 @@ This reference describes the registration step that makes a containerized model 
 
 ## What Registration Does
 
-Registration writes a row into the `models` table of `multiverse_state.db` based on a manifest under `store/models/<slug>/model.yaml`. The row records the model's display name, version, contract version, required omics, runtime image, and the path to a JSON schema describing its hyperparameters. The Configure tab in the GUI uses this row to compute the compatibility matrix and to render typed parameter controls.
+Registration appends a `model_registered` event to the catalog (`<state root>/catalog/events.jsonl`) from a manifest under `store/models/<slug>/model.yaml`. The record holds the model's display name, version, contract version, required omics, runtime image, and the path to a JSON schema describing its hyperparameters. Re-registering an unchanged manifest appends nothing. The GUI's manifest builder uses the record to compute compatible pairs and to render typed parameter controls.
 
 ```mermaid
 flowchart LR
-    A[model.yaml] --> B[multiverse register-model]
+    A[model.yaml] --> B[multiverse model register]
     C[hyperparameters schema] --> B
-    B --> D[models table in multiverse_state.db]
+    B --> D[catalog event log]
     D --> E[Configure compatibility matrix]
     D --> F[Parameter form rendering]
     D --> G[Runner image selection]
@@ -43,12 +43,12 @@ make register-model manifest=/path/to/model.yaml
 The Makefile delegates to the canonical CLI:
 
 ```bash
-uv run multiverse register-model --slug <slug>
-uv run multiverse register-model --manifest /path/to/model.yaml
-uv run multiverse register-model --slug <slug> --build
+uv run multiverse model register --slug <slug>
+uv run multiverse model register --manifest /path/to/model.yaml
+uv run multiverse model register --slug <slug> --build
 ```
 
-The six built-in models (`pca`, `mofa`, `multivi`, `mowgli`, `cobolt`, `totalvi`) are registered automatically by `make bootstrap`.
+The seven built-in models (`pca`, `mofa`, `mofa-cpu`, `multivi`, `mowgli`, `cobolt`, `totalvi`) are registered automatically by the bootstrap targets.
 
 ## `model.yaml` Schema
 
@@ -61,8 +61,8 @@ At least one of `runtime` (Docker) or `apptainer` (SIF) must be present; a model
 | `contract_version` | yes | Container I/O contract version; currently `1.0.0`. |
 | `supported_omics` | yes | List of modality slugs the model requires: `rna`, `atac`, `adt`. Use `["any"]` for a modality-agnostic model that runs on any dataset (see note below). |
 | `runtime.image` | yes (Docker) | Image tag invoked by the mvd Docker executor (e.g. `multiverse-pca:1.0.0`). Required for Docker-path runs; omit if the model is SIF-only. |
-| `apptainer.sif_path` | optional | Absolute or state-relative path to a pre-built `.sif` file. Set automatically by `multiverse build-sif`. |
-| `apptainer.def_file` | optional | Repo-relative path to a `Singularity.def` file. Used by `multiverse build-sif --method def-file`. |
+| `apptainer.sif_path` | optional | Absolute or state-relative path to a pre-built `.sif` file. Set automatically by `multiverse model build-sif`. |
+| `apptainer.def_file` | optional | Repo-relative path to a `Singularity.def` file. Used by `multiverse model build-sif --method def-file`. |
 | `apptainer.gpu_required` | optional | Boolean; request `--nv` when running under Apptainer (default `false`). |
 | `hyperparameters_schema` | recommended | Path (repo-relative) to the JSON schema used to render controls and validate sweep ranges. |
 | `preprocessing` | optional | Default preprocessing parameters (`n_top_genes`, `normalization_target_sum`, `log_normalization`, per-modality `scale`). Any field omitted falls back to the container's built-in default. See note below. |
@@ -176,7 +176,7 @@ After registering, in the GUI:
 From the CLI:
 
 ```bash
-uv run python -c "from multiverse.registry_db import list_models; print(list_models())"
+uv run multiverse catalog list
 ```
 
 ## Image Build
@@ -194,17 +194,20 @@ Built images follow the micromamba pattern documented in [Model Container Contra
 
 ### SIF files (Apptainer / Singularity)
 
-To run a model on an HPC cluster via `multiverse slurm-submit`, you need a SIF file. `multiverse build-sif` converts the model's Dockerfile or Singularity.def into a SIF and records the path in the registry:
+To run a model on an HPC cluster, you need a SIF file. `multiverse model build-sif` converts the model's Dockerfile or Singularity.def into a SIF and records the path for manifest-driven Slurm runs:
 
 ```bash
-# From a Dockerfile (docker-daemon method requires Docker running locally)
-multiverse build-sif --slug pca --output-dir /scratch/images/
+# From a Singularity.def (the built-in default; no Docker daemon required)
+make build-sif slug=pca SIF_OUTPUT_DIR=/scratch/images
 
-# From a Singularity.def (def-file method; no Docker daemon required)
-multiverse build-sif --slug my_hpc_model --method def-file --output-dir /scratch/images/
+# Convert an image in the local Docker daemon explicitly
+make build-sif slug=pca SIF_METHOD=docker-daemon SIF_OUTPUT_DIR=/scratch/images
 ```
 
-The method is auto-detected from `model.yaml`: if `build.dockerfile` is set, `docker-daemon` is used; if `apptainer.def_file` is set, `def-file` is used. Once built, the SIF path is stored in `asset_registry.db` and can be passed to `multiverse slurm-submit --image-sif <path>`.
+The CLI honors `apptainer.build_from` first, then prefers
+`apptainer.def_file`, and only falls back to `docker-daemon` when no definition
+is declared. Once built, the SIF is recorded in the catalog (`sif_materialized`;
+degraded unless derived from the pinned digest with `--from-digest`).
 
 ## Common Issues
 
@@ -213,4 +216,4 @@ The method is auto-detected from `model.yaml`: if `build.dockerfile` is set, `do
 | Model has no parameter controls | `hyperparameters_schema` path missing or schema invalid. | Validate the JSON; ensure the path is repo-relative. |
 | Model is never `Compatible` | `supported_omics` does not match any registered dataset. | Use canonical slugs: `rna`, `atac`, `adt`. |
 | Runner fails with `image not found` | Image tag in `runtime.image` does not exist on the daemon. | `docker images | grep <slug>`; run `make build-<slug>`. |
-| Model row marked `STALE` | `model.yaml` edited after registration. | Re-register: `make register-model slug=<slug>` or `uv run multiverse register-model --slug <slug>`. |
+| Model row marked `STALE` | `model.yaml` edited after registration. | Re-register: `make register-model slug=<slug>` or `uv run multiverse model register --slug <slug>`. |

@@ -2,7 +2,7 @@
 without the ML-legacy stack.
 
 Strategy v2 "Current Gaps and Next Moves" §1: control-plane tests
-(artifact, journal, simple, promotion, mvd, index, doctor, gc, broker,
+(artifact, journal, promotion, mvd, index, doctor, gc, broker,
 registration, client) must run on a minimal dev environment without
 ``scanpy``.
 
@@ -12,7 +12,7 @@ asserts the import succeeds. Test *fixtures* may still call into ML
 packages — those fixtures use ``pytest.importorskip`` so collection
 succeeds either way.
 
-(``test_artifact_validation`` and ``test_simple_mode`` and a handful of
+(``test_artifact_validation`` and a handful of
 other tests use ``h5py``/``numpy`` directly for synthesizing embeddings;
 ``h5py`` and ``numpy`` are NOT ML-legacy and remain required.)
 """
@@ -28,7 +28,6 @@ import pytest
 CONTROL_PLANE_TEST_MODULES = (
     "tests.unit.test_artifact_contract",
     "tests.unit.test_artifact_validation",
-    "tests.unit.test_simple_mode",
     "tests.unit.test_journal",
     "tests.unit.test_promotion_saga",
     "tests.unit.test_docker_supervisor",
@@ -75,7 +74,6 @@ def _block_script(target_module: str) -> str:
 _CONTROL_PLANE_PACKAGES = (
     "multiverse.artifact",
     "multiverse.journal",
-    "multiverse.simple",
     "multiverse.promotion",
     "multiverse.docker_supervisor",
     "multiverse.mvd",

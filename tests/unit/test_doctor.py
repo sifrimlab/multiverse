@@ -23,22 +23,51 @@ from pathlib import Path
 
 import pytest
 
-from multiverse.doctor import (BLOCKED, DANGEROUS, DEGRADED,
-                               HEALTH_PROBE_NAMESPACES,
-                               HEALTH_PROBE_TTL_SECONDS, SUPPORTED,
-                               DoctorReport, DoctorSection, ProbeOutcome,
-                               SectionStatus, sweep_expired_health_probes)
-from multiverse.doctor.health_probes import (CleanupResult,
-                                             LeakInventoryResult,
-                                             probe_workspace_directory)
-from multiverse.doctor.storage_probes import (StorageLevel,
-                                              probe_atomic_rename,
-                                              probe_cloud_sync_heuristic,
-                                              probe_free_space,
-                                              probe_fsync_dir,
-                                              probe_fsync_file,
-                                              probe_write_then_read,
-                                              run_storage_probes)
+from multiverse.doctor import (
+    BLOCKED,
+    DANGEROUS,
+    DEGRADED,
+    HEALTH_PROBE_NAMESPACES,
+    HEALTH_PROBE_TTL_SECONDS,
+    SUPPORTED,
+    DoctorReport,
+    DoctorSection,
+    ProbeOutcome,
+    SectionStatus,
+    sweep_expired_health_probes,
+)
+from multiverse.doctor.health_probes import (
+    CleanupResult,
+    LeakInventoryResult,
+    probe_workspace_directory,
+)
+from multiverse.doctor.storage_probes import (
+    probe_cloud_sync_heuristic,
+    probe_free_space,
+    probe_write_then_read,
+    run_storage_probes,
+)
+
+
+def test_engine_probe_warns_when_no_complete_backend(monkeypatch) -> None:
+    from multiverse.doctor.engines_probe import probe_container_engines
+
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    report = probe_container_engines(required_backend="any")
+    assert report.probe is ProbeOutcome.FAIL
+    assert "not ready" in (report.detail or "")
+
+
+def test_engine_probe_accepts_complete_slurm_apptainer_path(monkeypatch) -> None:
+    from multiverse.doctor.engines_probe import probe_container_engines
+
+    present = {"apptainer", "sbatch", "sacct", "scancel"}
+    monkeypatch.setattr(
+        "shutil.which", lambda name: f"/usr/bin/{name}" if name in present else None
+    )
+    report = probe_container_engines(required_backend="slurm")
+    assert report.probe is ProbeOutcome.PASS
+
 
 # ---------------------------------------------------------------------------
 # 1. Storage probes on a healthy path
@@ -263,8 +292,7 @@ def test_health_probe_namespaces_match_strategy() -> None:
 def test_storage_report_lists_degraded_capabilities(tmp_path: Path) -> None:
     # Force a degraded result on at least one probe by passing absurd
     # tight free-space thresholds.
-    from multiverse.doctor.storage_probes import (StorageProbeResult,
-                                                  StorageReport)
+    from multiverse.doctor.storage_probes import StorageProbeResult, StorageReport
 
     report = StorageReport(
         root=tmp_path,

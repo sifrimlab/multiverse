@@ -135,6 +135,9 @@ def rebuild_index(
 
     # --- Phase 2: classify each attempt. ---------------------------------
     for attempt, attempt_facts in facts.items():
+        if attempt_facts.legacy is not None:
+            _project_legacy(index, attempt, attempt_facts)
+            continue
         classification = _classify(attempt_facts, store=store, engine=engine)
         result.classifications.append(classification)
         _tally(result, classification.primary_state)
@@ -154,6 +157,8 @@ def rebuild_index(
                 "user_id": attempt_facts.user_id,
             }
         )
+        if attempt_facts.hidden:
+            index.hide_run(attempt, attempt_facts.hidden_reason)
         for plugin, status in attempt_facts.projections.items():
             index.set_projection(
                 physical_attempt_id=attempt,
@@ -200,6 +205,9 @@ class _AttemptFacts:
     last_seq: int = 0
     options: Dict[str, Any] = field(default_factory=dict)
     projections: Dict[str, str] = field(default_factory=dict)
+    hidden_reason: Optional[str] = None
+    hidden: bool = False
+    legacy: Optional[Dict[str, Any]] = None
     user_id: Optional[str] = None
     reservation_events: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -257,11 +265,33 @@ class _AttemptFacts:
             self.cancel_requested = True
         elif record.kind is JournalKind.CANCELLED:
             self.last_journal_state = PrimaryState.CANCELLED.value
+        elif record.kind is JournalKind.LEGACY_IMPORT:
+            self.legacy = dict(record.payload)
+            self.submitted_wall_iso = self.submitted_wall_iso or record.wall_iso
+        elif record.kind is JournalKind.RUN_TOMBSTONED:
+            self.hidden, self.hidden_reason = True, record.payload.get("reason")
         elif record.kind is JournalKind.PROJECTION_STATUS:
             plugin = record.payload.get("plugin")
             status = record.payload.get("status")
             if plugin and status:
                 self.projections[plugin] = status
+
+
+def _project_legacy(index: SqliteIndex, attempt: str, facts: "_AttemptFacts") -> None:
+    """Imported pre-kernel run: listed, clearly marked, never re-classified
+    against the artifact tree (legacy outputs carry no verified manifest)."""
+    legacy = facts.legacy or {}
+    index.upsert_run({
+        "physical_attempt_id": attempt,
+        "primary_state": f"LEGACY_{str(legacy.get('status') or 'UNKNOWN').upper()}",
+        "failure_reason": legacy.get("failure_reason"),
+        "artifact_dir": legacy.get("output_path"),
+        "submitted_wall_iso": facts.submitted_wall_iso,
+        "last_seq": facts.last_seq,
+        "options": {"legacy_import": True, **legacy},
+    })
+    if facts.hidden:
+        index.hide_run(attempt, facts.hidden_reason)
 
 
 def _classify(

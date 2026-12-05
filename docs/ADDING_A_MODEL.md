@@ -1,14 +1,23 @@
 # Adding a Model
 
+> **Check before you register:** `uv run multiverse dev store/models/<slug>` runs the
+> contract-v2 checklist and tells you what strict mode will say about your image;
+> add `--run` to execute your entrypoint against a small fixture dataset.
+>
+> **Have a script, not a container?** Expose `embed(input_path, params, seed)`
+> returning an `(n_obs, k)` array, then
+> `uv run multiverse model wrap --script my_method.py --env requirements.txt --name MyMethod -o store/models/my-method`
+> generates the model directory (Dockerfile, adapter, `model.yaml`).
+
 This how-to is for developers adding a new integration model to Multiverse. Once your model is registered, users should be able to select it in the GUI, set parameters, and receive standard artifacts.
 
 ## Goal
 
 A good model behaves like this:
 
-1. It appears in the Registry model table.
+1. It appears in the Catalog view's Models table.
 2. It is reported `Compatible` only against datasets that supply its required omics.
-3. Its hyperparameters appear as typed controls on the **Configure** tab, derived from its JSON schema.
+3. Its hyperparameters appear as typed controls in **Plan & Run → Build a manifest from the catalog**, derived from its JSON schema.
 4. It runs under the container contract documented in [Model Container Contract](MODEL_CONTAINER_CONTRACT.md).
 5. It writes the required artifacts (`embeddings.h5`, `metrics.json`, `umap.png`, `run.log`).
 6. Its results are comparable to other models in the Results tab and in MLflow.

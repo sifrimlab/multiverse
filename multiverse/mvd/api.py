@@ -22,6 +22,7 @@ KERNEL_VERBS: tuple[str, ...] = (
     "stream_events",
     "health",
     "report_projection_status",
+    "tombstone_run",
 )
 
 
@@ -116,6 +117,17 @@ class KernelAPI(Protocol):
 
         Returns:
             A snapshot of kernel liveness and counters.
+        """
+        ...
+
+    async def tombstone_run(
+        self, *, physical_attempt_id: str, reason: Optional[str] = None
+    ) -> None:
+        """Hide a terminal run from listings; journaled so the index projects
+        it across ``rebuild-index``. Artifacts are untouched (gc owns removal).
+
+        Raises:
+            KeyError: unknown run. ValueError: run is not terminal.
         """
         ...
 

@@ -95,13 +95,11 @@ with open(dataset_dir / "dataset.yaml", "w") as f:
 Sequential GUI workflow:
 
 1. Start multiverse and open `http://localhost:28501`.
-2. Open the **Registry** tab.
-3. Expand **Register New Dataset**.
-4. If you already wrote `dataset.yaml`, keep **Build manifest from fields** off and enter the manifest path.
-5. If you want the GUI to create the manifest, switch **Build manifest from fields** on and fill in dataset name, omics, file paths, `batch_key`, and `cell_type_key`.
-6. Click **Register Dataset**.
-7. Click **Refresh Registry**.
-8. Confirm the dataset appears as `READY`.
+2. Open the **Catalog** view and expand **Register a dataset or model**.
+3. If you already wrote `dataset.yaml`, choose **dataset** and enter the manifest path.
+4. If you want the GUI to create the manifest, choose **dataset from fields** and fill in dataset name, omics, file paths, `batch_key`, and `cell_type_key`.
+5. Click **Register** (or **Register dataset**).
+6. Confirm the dataset appears in the Datasets table; raw-file datasets are offered for **Preprocess**.
 
 ## Read Results Back into Jupyter
 

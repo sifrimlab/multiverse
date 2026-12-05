@@ -5,15 +5,18 @@ dataset regardless of modality. These tests pin both halves of the contract:
 
 * ``ModelManifest`` accepts ``['any']`` but rejects mixing ``any`` with a
   concrete modality.
-* ``generate_compatibility_matrix`` treats an ``['any']`` model as compatible
-  with every dataset.
+* the planner's compatibility check (``multiverse.app.preflight.compatible``,
+  behind the GUI's manifest builder and the manifest-less cross-join) treats an
+  ``['any']`` model as compatible with every dataset.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from multiverse.registry import generate_compatibility_matrix
+from multiverse.app.manifest_builder import compatible_pairs
+from multiverse.app.preflight import compatible
+from multiverse.catalog.log import CatalogDataset, CatalogModel
 
 
 def _make_manifest(omics):
@@ -42,25 +45,14 @@ def test_manifest_rejects_any_mixed_with_modality():
         _make_manifest(["any", "rna"])
 
 
-def test_compatibility_matrix_any_is_compatible_with_all_datasets():
-    datasets = [
-        {"name": "RNA only", "omics_available": ["rna"]},
-        {"name": "Multiome", "omics_available": ["rna", "atac"]},
-    ]
-    models = [{"name": "agnostic", "supported_omics": ["any"]}]
-
-    matrix = generate_compatibility_matrix(datasets, models)
-
-    assert matrix.loc["RNA only", "agnostic"] == "Compatible"
-    assert matrix.loc["Multiome", "agnostic"] == "Compatible"
+def test_any_is_compatible_with_all_datasets():
+    datasets = [CatalogDataset(slug="rna_only", name="RNA only", path="/r", omics=("rna",)),
+                CatalogDataset(slug="multiome", name="Multiome", path="/m", omics=("rna", "atac"))]
+    models = [CatalogModel(slug="agnostic", version="1.0.0", supported_omics=("any",)),
+              CatalogModel(slug="atac_only", version="1.0.0", supported_omics=("atac",))]
+    assert compatible_pairs(datasets, models) == [
+        ("multiome", "agnostic"), ("multiome", "atac_only"), ("rna_only", "agnostic")]
 
 
-def test_compatibility_matrix_any_from_json_string():
-    """SQLite stores supported_omics as a JSON string; ``any`` must still
-    resolve to Compatible after deserialization."""
-    datasets = [{"name": "RNA only", "omics_available": '["rna"]'}]
-    models = [{"name": "agnostic", "supported_omics": '["any"]'}]
-
-    matrix = generate_compatibility_matrix(datasets, models)
-
-    assert matrix.loc["RNA only", "agnostic"] == "Compatible"
+def test_any_is_case_insensitive():
+    assert compatible(("ANY",), ("rna",)) and not compatible(("adt",), ("RNA",))

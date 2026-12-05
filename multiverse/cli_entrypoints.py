@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
@@ -84,6 +85,21 @@ def doctor_main(argv: Optional[List[str]] = None) -> int:
         help="Emit a machine-readable JSON report on stdout.",
     )
     parser.add_argument(
+        "--backend",
+        choices=["any", "docker", "apptainer", "slurm"],
+        default="any",
+        help=(
+            "Execution backend whose readiness must be checked. 'any' warns "
+            "when no complete Docker or Slurm+Apptainer path is available."
+        ),
+    )
+    parser.add_argument(
+        "--apptainer-sif",
+        type=Path,
+        default=None,
+        help="Also probe isolation enforceability (network/memory/GPU) against this SIF.",
+    )
+    parser.add_argument(
         "--deep-slurm",
         action="store_true",
         help=(
@@ -129,16 +145,23 @@ def doctor_main(argv: Optional[List[str]] = None) -> int:
         rows=[state_paths_report.to_dict()],
     )
 
-    engines_report = probe_container_engines(deep=False)
+    engines_report = probe_container_engines(
+        deep=False, required_backend="any" if args.backend == "apptainer" else args.backend
+    )
     engines_rows = [engines_report.to_dict()]
-    engines_status = SectionStatus.OK  # diagnostic-only; never blocks
+    if engines_report.probe.value == "fail":
+        engines_status = (
+            SectionStatus.WARNING if args.backend == "any" else SectionStatus.BLOCKED
+        )
+    else:
+        engines_status = SectionStatus.OK
     if args.deep_slurm:
         slurm_deep = probe_slurm_deep(
             smoke_test=True,
             smoke_partition=args.slurm_smoke_partition,
         )
         engines_rows.append(slurm_deep.to_dict())
-        if slurm_deep.probe.value == "fail":
+        if slurm_deep.probe.value == "fail" and engines_status is SectionStatus.OK:
             engines_status = SectionStatus.WARNING
     engines_section = DoctorSection(
         name="engines",
@@ -194,8 +217,19 @@ def doctor_main(argv: Optional[List[str]] = None) -> int:
     if args.repair_health_probes:
         sweep_report = sweep_expired_health_probes(workspaces_root)
 
+    sections_extra = []
+    if args.backend in ("apptainer", "slurm") or args.apptainer_sif:
+        from .doctor.apptainer_probe import apptainer_facts, apptainer_section_rows
+
+        a_status, a_rows, a_summary = apptainer_section_rows(
+            apptainer_facts(state_root, sif=args.apptainer_sif),
+            required=args.backend in ("apptainer", "slurm"),
+        )
+        sections_extra.append(DoctorSection(name="apptainer", status=SectionStatus(a_status),
+                                            rows=a_rows, summary=a_summary))
     report = DoctorReport(
         sections=[
+            *sections_extra,
             state_paths_section,
             engines_section,
             storage_section,
@@ -402,8 +436,7 @@ def gc_main(argv: Optional[List[str]] = None) -> int:
         print("--apply and --dry-run are mutually exclusive", file=sys.stderr)
         return 2
 
-    from .gc import (RetentionPolicy, apply_plan, build_plan,
-                     enumerate_candidates)
+    from .gc import RetentionPolicy, apply_plan, build_plan, enumerate_candidates
     from .promotion import StoreLayout
 
     store_root = args.store_root or _default_store_root()
@@ -523,14 +556,23 @@ def evaluate_main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--cohort",
         type=Path,
-        required=True,
+        required=False,
         help="Path to a launch cohort.json (under <output>/.multiverse/launches/<id>/).",
     )
     parser.add_argument(
         "--image",
         default=None,
         help="Evaluation image tag (default: $MULTIVERSE_EVALUATION_IMAGE or "
-        "multiverse-evaluate:latest).",
+        "multiverse-evaluate:latest); with --backend apptainer, a .sif path (default: "
+        "$MULTIVERSE_EVALUATION_SIF, else multiverse-evaluate.sif in $MULTIVERSE_SIF_DIR "
+        "or <state root>/sif).",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "docker", "apptainer", "host"],
+        default="auto",
+        help="Evaluation runtime (default: the Docker container when Docker answers, "
+        "else the Apptainer SIF, else the host).",
     )
     parser.add_argument(
         "--all-members",
@@ -554,10 +596,26 @@ def evaluate_main(argv: Optional[List[str]] = None) -> int:
         help="Re-evaluate members already recorded as 'done' instead of skipping "
         "them (evaluation is idempotent by default).",
     )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Run output directory: evaluate its latest launch (instead of --cohort).",
+    )
     args = parser.parse_args(argv)
 
     from .evaluation.docker_runner import EvaluationError, run_cohort_evaluation
 
+    if args.cohort is None:
+        if args.output is None:
+            parser.error("give --cohort or --output")
+        from .app.evaluation import latest_cohort
+
+        try:
+            args.cohort = latest_cohort(args.output)
+        except FileNotFoundError as exc:
+            print(f"evaluate: {exc}", file=sys.stderr)
+            return 2
     try:
         return run_cohort_evaluation(
             args.cohort,
@@ -566,6 +624,7 @@ def evaluate_main(argv: Optional[List[str]] = None) -> int:
             force=args.force,
             auto_build=not args.no_build,
             force_build=args.force_build,
+            backend=args.backend,
         )
     except EvaluationError as exc:
         print(f"evaluate: {exc}", file=sys.stderr)
@@ -611,8 +670,6 @@ def _build_mlflow_target(tracking_uri: Optional[str]):
     )
 
     # Defer to a thin adapter living alongside the projection module.
-    from .projection.base import MLflowTarget  # for typing only
-
     class _RealAdapter:
         name = "mlflow"
 
@@ -620,7 +677,9 @@ def _build_mlflow_target(tracking_uri: Optional[str]):
             mlflow.set_tracking_uri(uri)
 
         def create_run(self, *, experiment_name, run_name, tags):
-            mlflow.set_experiment(experiment_name)
+            from multiverse.mlflow_sdk import ensure_experiment
+
+            ensure_experiment(mlflow, experiment_name, uri)
             with mlflow.start_run(run_name=run_name, tags=dict(tags)) as run:
                 self._current = run.info.run_id
             return self._current
@@ -787,177 +846,6 @@ def migrate_state_dir_main(argv: Optional[List[str]] = None) -> int:
 # ---------------------------------------------------------------------------
 
 
-def slurm_submit_main(argv: Optional[List[str]] = None) -> int:
-    """``multiverse slurm-submit`` (STRATEGY M4).
-
-    Submit one job through :class:`~multiverse.mvd.MvdSlurmExecutor`
-    against the real Slurm engine on a login node. The shape is
-    intentionally narrow — one job per invocation — so a user can wire
-    this up in a shell loop without us reinventing the manifest parser
-    for HPC.
-
-    The broker is configured with ``max_inflight_dispatches`` so the
-    M3 reservation ledger still records the dispatch.
-    """
-    parser = argparse.ArgumentParser(prog="multiverse slurm-submit")
-    parser.add_argument(
-        "--state-root",
-        type=Path,
-        default=None,
-        help="State root (default: $MULTIVERSE_STATE_DIR / config / $XDG_STATE_HOME/multiverse / $HOME/.multiverse).",
-    )
-    parser.add_argument("--model-slug", required=True)
-    parser.add_argument(
-        "--image-sif",
-        required=True,
-        type=Path,
-        help="Path to a pre-built SIF; M2 dual-digest invariant applies.",
-    )
-    parser.add_argument(
-        "--image-digest",
-        default=None,
-        help="OCI digest the SIF was built from (sha256:...).",
-    )
-    parser.add_argument("--dataset-slug", required=True)
-    parser.add_argument("--dataset-path", required=True, type=Path)
-    parser.add_argument("--dataset-n-obs", required=True, type=int)
-    parser.add_argument("--dataset-n-vars", type=int, default=None)
-    parser.add_argument(
-        "--params-json",
-        default="{}",
-        help="JSON object of hyperparameters; defaults to '{}'.",
-    )
-    parser.add_argument(
-        "--validators",
-        choices=["basic", "strict", "developer"],
-        default="basic",
-    )
-    parser.add_argument("--partition", default=None)
-    parser.add_argument("--account", default=None)
-    parser.add_argument("--qos", default=None)
-    parser.add_argument("--time-minutes", type=int, default=None)
-    parser.add_argument("--mem-gb", type=int, default=None)
-    parser.add_argument("--cpus-per-task", type=int, default=1)
-    parser.add_argument("--gpus", type=int, default=None)
-    parser.add_argument(
-        "--max-inflight",
-        type=int,
-        default=8,
-        help="Broker dispatch budget; M4 §2.",
-    )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-    )
-    parser.add_argument(
-        "--accept-degraded",
-        action="store_true",
-        default=False,
-        help=(
-            "Allow launching with a non-strict-acceptable image identity "
-            "(e.g. unverified_local). Off by default — the M2 fail-closed default."
-        ),
-    )
-    args = parser.parse_args(argv)
-
-    import asyncio as _asyncio
-
-    from .artifact import BootContext
-    from .broker import HostMetrics, InMemoryHostObserver, ResourceBroker
-    from .journal import JournalLayout, JournalWriter
-    from .mvd import (Kernel, KernelConfig, MvdSlurmExecutor, PrimaryState,
-                      build_slurm_executor_options)
-    from .promotion import StoreLayout
-    from .slurm import RealSlurmEngine
-
-    try:
-        params = json.loads(args.params_json)
-    except json.JSONDecodeError as exc:
-        print(f"--params-json is not valid JSON: {exc}", file=sys.stderr)
-        return 2
-    if not isinstance(params, dict):
-        print("--params-json must be a JSON object", file=sys.stderr)
-        return 2
-
-    state_root = args.state_root or _default_state_root()
-    state_root.mkdir(parents=True, exist_ok=True)
-    config = KernelConfig(
-        state_root=state_root,
-        accept_degraded=args.accept_degraded,
-    )
-    layout = JournalLayout.at(state_root / "journal").ensure()
-    boot = BootContext.new(mvd_version="0.1.0-mvd")
-    journal = JournalWriter(layout, boot_id=boot.boot_id, user_id=config.user_id)
-    store = StoreLayout(root=state_root / "store").ensure()
-    broker = ResourceBroker(
-        observer=InMemoryHostObserver(
-            HostMetrics(ram_free_bytes=1, ram_total_bytes=1024)
-        ),
-        max_inflight_dispatches=args.max_inflight,
-        journal=journal,
-    )
-    executor = MvdSlurmExecutor(
-        journal=journal,
-        boot=boot,
-        store=store,
-        engine=RealSlurmEngine(),
-        broker=broker,
-        state_root=state_root,
-        accept_degraded=config.accept_degraded,
-        user_id=config.user_id,
-    )
-    kernel = Kernel(
-        config,
-        executor=executor,
-        journal=journal,
-        boot=boot,
-        broker=broker,
-    )
-
-    options = build_slurm_executor_options(
-        model_slug=args.model_slug,
-        image_sif=str(args.image_sif),
-        image_digest=args.image_digest,
-        dataset_slug=args.dataset_slug,
-        dataset_path=str(args.dataset_path),
-        dataset_n_obs=args.dataset_n_obs,
-        dataset_n_vars=args.dataset_n_vars,
-        params=params,
-        validators=args.validators,
-        seed=args.seed,
-        partition=args.partition,
-        account=args.account,
-        qos=args.qos,
-        time_minutes=args.time_minutes,
-        mem_gb=args.mem_gb,
-        cpus_per_task=args.cpus_per_task,
-        gpus=args.gpus,
-    )
-
-    async def _drive() -> int:
-        attempt = await kernel.submit_run(
-            manifest_path="(slurm-submit cli)", options=options
-        )
-        task = kernel._execution_tasks.get(attempt)  # type: ignore[attr-defined]
-        if task is not None:
-            try:
-                await task
-            except Exception as exc:  # noqa: BLE001 — surface, don't swallow
-                print(
-                    f"executor crashed for {attempt}: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
-        snap = await kernel.query_run(physical_attempt_id=attempt)
-        print(json.dumps(snap, indent=2, sort_keys=True, default=str))
-        await kernel.shutdown()
-        return (
-            0 if snap.get("primary_state") == PrimaryState.ARTIFACT_SUCCESS.value else 1
-        )
-
-    return _asyncio.run(_drive())
-
-
 # ---------------------------------------------------------------------------
 # multiverse build-sif
 # ---------------------------------------------------------------------------
@@ -973,13 +861,18 @@ def _resolve_def_file(def_file_ref: str, manifest_path: Path):
     """
     from pathlib import Path as _Path
 
-    from .registry_db import MODELS_DIR
+    from .state_paths import BUILTIN_STORE_DIR
 
     ref = _Path(def_file_ref)
     if ref.is_absolute():
         return ref if ref.is_file() else None
 
-    repo_root = _Path(MODELS_DIR).parent.parent  # <repo>/store/models -> <repo>
+    # Built-in manifests store repo-root-relative def_file paths (e.g.
+    # ``store/models/pca/container/Singularity.def``) that anchor at the source
+    # store's repo root, NOT the runtime state store. Anchoring at the state
+    # store broke def-file resolution whenever $MULTIVERSE_STATE_DIR was
+    # external (issue #39).
+    repo_root = BUILTIN_STORE_DIR.parent  # <repo>/store -> <repo>
     candidates = [
         _Path.cwd() / ref,  # repo-root-relative when run from checkout
         repo_root / ref,  # repo-root-relative, location-independent
@@ -991,11 +884,80 @@ def _resolve_def_file(def_file_ref: str, manifest_path: Path):
     return None
 
 
+def _catalog_digest_ref(state_root, slug, version, manifest):
+    """``repo@sha256:...`` from the catalog's recorded image digest, if any."""
+    from .catalog import CatalogLog
+
+    rec = CatalogLog(state_root).state().models.get((slug, version))
+    if rec is None or not rec.image_digest:
+        return None
+    image = rec.image or (manifest.runtime.image if manifest.runtime else "")
+    repo = image.split("@", 1)[0]
+    if ":" in repo.rsplit("/", 1)[-1]:
+        repo = repo.rsplit(":", 1)[0]
+    return f"{repo}@{rec.image_digest}"
+
+
+def _sif_from_digest(slug, version, digest_ref, state_root) -> int:
+    """ADR 0002: the SIF is derived from the pinned OCI digest (pull by digest
+    into the content-addressed cache) and recorded with derivation evidence."""
+    from .apptainer.images import ImageResolutionError, materialize_sif, parse_pinned
+    from .catalog import CatalogLog
+    from .catalog.register import bind_sif
+
+    if not digest_ref or parse_pinned(digest_ref) is None:
+        print(f"error: --from-digest must be name@sha256:<digest>, got {digest_ref!r}",
+              file=sys.stderr)
+        return 1
+    import shutil as _shutil
+
+    binary = _shutil.which("apptainer") or _shutil.which("singularity")
+    if binary is None:
+        print("error: 'apptainer' (or 'singularity') not found on PATH", file=sys.stderr)
+        return 1
+    try:
+        sif = materialize_sif(digest_ref, state_root=state_root, binary=binary)
+    except ImageResolutionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not bind_sif(CatalogLog(state_root), slug, version, str(sif.path), degraded=False,
+                    image_digest=sif.source_digest):
+        print(f"note: {slug}@{version} is not in the catalog; SIF not recorded "
+              "(register the model first)", file=sys.stderr)
+    print(f"SIF {sif.path}\n  built_from {sif.source_digest}\n  sif sha256 {sif.sif_sha256} (runtime witness)")
+    return 0
+
+
+def _sif_build_env(state_root: Path, build_cmd: List[str]):
+    """Environment and working directory for ``apptainer build``.
+
+    * The image cache defaults to ``$HOME/.apptainer``, which overflows the
+      small home quotas of HPC sites (CUDA bases are several GB): when neither
+      ``APPTAINER_CACHEDIR`` nor ``SINGULARITY_CACHEDIR`` is set, use
+      ``<state root>/cache/apptainer``.
+    * A definition file's ``%files`` paths are relative to the checkout that
+      holds it (``store/models/<slug>/...``, ``multiverse/``), so build from
+      that checkout, whatever directory the caller (e.g. the GUI) runs in.
+    """
+    env = dict(os.environ)
+    if not (env.get("APPTAINER_CACHEDIR") or env.get("SINGULARITY_CACHEDIR")):
+        cache = Path(state_root) / "cache" / "apptainer"
+        cache.mkdir(parents=True, exist_ok=True)
+        env["APPTAINER_CACHEDIR"] = str(cache)
+        print(f"note: APPTAINER_CACHEDIR not set; caching images in {cache}")
+    cwd = None
+    src = Path(str(build_cmd[-1]))
+    if src.suffix == ".def" and src.is_file():
+        cwd = next((str(d) for d in src.resolve().parents if (d / "pyproject.toml").is_file()),
+                   None)
+    return env, cwd
+
+
 def build_sif_main(argv=None):
     """Build an Apptainer SIF from a model's Dockerfile or Singularity.def.
 
-    Resolves the build method from the model manifest (docker-daemon when a
-    Dockerfile/runtime image is set, else def-file), streams the
+    Resolves the build method from ``apptainer.build_from`` when declared,
+    otherwise preferring a Singularity.def over the Docker daemon, streams the
     ``apptainer build`` output, then records the resulting ``sif_path`` in
     the asset registry — registering the model from its manifest first if it
     is not yet present, so the path lands on a real row.
@@ -1024,9 +986,18 @@ def build_sif_main(argv=None):
     )
     parser.add_argument(
         "--method",
-        choices=["docker-daemon", "def-file"],
+        choices=["oci-digest", "docker-daemon", "def-file"],
         default=None,
-        help="Build method: docker-daemon (default when build.dockerfile set) or def-file",
+        help=(
+            "Build method. Defaults to oci-digest (pull from the pinned image digest, "
+            "ADR 0002) when a digest is known, else apptainer.build_from, then def-file, "
+            "then docker-daemon (both degraded: no derivation evidence)."
+        ),
+    )
+    parser.add_argument(
+        "--from-digest",
+        default=None,
+        help="Pinned OCI reference to derive the SIF from: name@sha256:<digest>.",
     )
     parser.add_argument(
         "--force",
@@ -1046,7 +1017,8 @@ def build_sif_main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    from .asset_registry import set_model_sif_path
+    from .catalog import CatalogLog
+    from .catalog.register import bind_sif
     from .models_ingest import load_model_manifest, resolve_model_manifest_path
     from .state_paths import resolve_state_root
 
@@ -1066,17 +1038,30 @@ def build_sif_main(argv=None):
     version = manifest.version
     sif_filename = f"{args.slug}-{version}.sif"
 
-    output_dir = args.output_dir or (state_root / "sif")
-    output_dir = Path(output_dir)
+    # Absolute: the build may run from the def file's checkout (_sif_build_env).
+    state_root = Path(state_root).expanduser().resolve()
+    # SIFs are GBs each: $MULTIVERSE_SIF_DIR moves them off a small quota
+    # (e.g. to scratch) for every build, the GUI's included.
+    output_dir = Path(args.output_dir or os.environ.get("MULTIVERSE_SIF_DIR")
+                      or (state_root / "sif")).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / sif_filename
 
+    digest_ref = args.from_digest or _catalog_digest_ref(state_root, args.slug, version, manifest)
+    if args.method == "oci-digest" or (args.method is None and digest_ref):
+        return _sif_from_digest(args.slug, version, digest_ref, state_root)
+
     method = args.method
     if method is None:
-        if manifest.build and manifest.build.dockerfile:
+        declared = manifest.apptainer.build_from if manifest.apptainer else None
+        if declared in {"def_file", "def-file"}:
+            method = "def-file"
+        elif declared in {"dockerfile", "docker-daemon"}:
             method = "docker-daemon"
         elif manifest.apptainer and manifest.apptainer.def_file:
             method = "def-file"
+        elif manifest.build and manifest.build.dockerfile:
+            method = "docker-daemon"
         else:
             print(
                 "error: cannot determine build method; specify --method docker-daemon or --method def-file",
@@ -1158,6 +1143,7 @@ def build_sif_main(argv=None):
         return 1
 
     print(f"Building SIF: {' '.join(str(c) for c in build_cmd)}")
+    env, cwd = _sif_build_env(Path(state_root), build_cmd)
 
     # --- Stream apptainer build output ---
     proc = subprocess.Popen(
@@ -1165,6 +1151,8 @@ def build_sif_main(argv=None):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=env,
+        cwd=cwd,
     )
     for line in proc.stdout:
         print(line, end="", flush=True)
@@ -1179,14 +1167,14 @@ def build_sif_main(argv=None):
 
     print(f"SIF built: {output_path}")
 
-    # --- Record sif_path in asset_registry ---
-    # The SIF is only useful to `multiverse run --backend slurm` if the model
-    # row carries its path. If the model is not yet registered, register it
-    # from the manifest first (idempotent) so the update lands on a real row
-    # rather than silently no-op'ing.
-    updated = set_model_sif_path(
-        args.slug, version, str(output_path), state_root=state_root
-    )
+    # --- Record the SIF in the catalog (degraded: built by path, no built_from) ---
+    # If the model is not yet registered, register it from the manifest first
+    # (idempotent) so the binding lands on a real record.
+    def _bind() -> bool:
+        return bind_sif(CatalogLog(state_root), args.slug, version, str(output_path),
+                        degraded=True)
+
+    updated = _bind()
     if not updated:
         from .models_ingest import register_model_from_manifest
 
@@ -1203,12 +1191,16 @@ def build_sif_main(argv=None):
                 file=sys.stderr,
             )
             return 1
-        updated = set_model_sif_path(
-            args.slug, version, str(output_path), state_root=state_root
-        )
+        updated = _bind()
 
     if updated:
-        print(f"Recorded sif_path in asset registry: {output_path}")
+        print(f"Recorded sif_path in the catalog: {output_path}")
+        print(
+            f"note: built with --method {method}: this SIF has no derivation evidence "
+            "(no built_from), so it runs degraded and strict mode refuses it. Derive it "
+            "from the pinned image instead: --from-digest <name>@sha256:<digest> (ADR 0002).",
+            file=sys.stderr,
+        )
     else:
         print(
             f"error: failed to record sif_path for model '{args.slug}' version '{version}'.",
@@ -1226,12 +1218,30 @@ COMMANDS = {
     "mlflow-sync": mlflow_sync_main,
     "evaluate": evaluate_main,
     "migrate-state-dir": migrate_state_dir_main,
-    "slurm-submit": slurm_submit_main,
+    "run": lambda argv: _new_cli("run_main", argv),
     "build-sif": build_sif_main,
+    "manifest": lambda argv: _new_cli("manifest_main", argv),
+    "migrate": lambda argv: _new_cli("migrate_main", argv),
+    "daemon": lambda argv: _new_cli("daemon_main", argv),
+    "runs": lambda argv: _new_cli("runs_main", argv),
+    "run-local": lambda argv: _new_cli("run_local_main", argv),
+    "hpc": lambda argv: _new_cli("hpc_main", argv),
+    "catalog": lambda argv: _new_cli("catalog_main", argv),
+    "verify": lambda argv: _new_cli("verify_main", argv),
+    "bundle": lambda argv: _new_cli("bundle_main", argv),
+    "dev": lambda argv: _new_cli("dev_main", argv),
+    "report": lambda argv: _new_cli("report_main", argv),
+    "wrap": lambda argv: _new_cli("wrap_main", argv),
 }
 
+
+def _new_cli(handler: str, argv: List[str]) -> int:
+    """Dispatch into the new command tree (multiverse.cli) lazily."""
+    from .cli import commands
+
+    return getattr(commands, handler)(argv)
+
 RUNNER_COMMANDS = {
-    "run",
     "register-dataset",
     "preprocess-dataset",
     "register-model",
@@ -1241,31 +1251,90 @@ RUNNER_COMMANDS = {
 
 
 def _runner_cli_main(cmd: str, argv: List[str]) -> int:
-    """Delegate legacy runner/registration commands through the canonical
-    top-level command without importing the runner at module load time.
-    """
-    from .runner import cli as runner_cli
+    """Run a registration command (multiverse.registration_cli), loaded lazily."""
+    from . import registration_cli
 
-    old_argv = sys.argv
-    sys.argv = ["multiverse", cmd, *argv]
     try:
-        try:
-            result = runner_cli.main()
-        except SystemExit as exc:
-            code = exc.code
-            if code is None:
-                return 0
-            return int(code) if isinstance(code, int) else 1
-        return int(result or 0)
-    finally:
-        sys.argv = old_argv
+        return int(registration_cli.main([cmd, *argv]) or 0)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        return int(code) if isinstance(code, int) else 1
+
+
+# APP-LAYER-REDESIGN §4.1: new noun-verb names. Values are the current
+# implementation (legacy runner verb or first-class command).
+NEW_TREE = {
+    ("data", "register"): "register-dataset",
+    ("data", "preprocess"): "preprocess-dataset",
+    ("model", "register"): "register-model",
+    ("model", "build"): ("models", "build"),
+    ("model", "build-sif"): "build-sif",
+    ("model", "wrap"): "wrap",
+    ("maintain", "gc"): "gc",
+    ("maintain", "rebuild-index"): "rebuild-index",
+    ("maintain", "mlflow-sync"): "mlflow-sync",
+    ("eval",): "evaluate",
+    ("init",): "init-db",
+}
+
+# Old name -> new name, announced for one release before removal.
+DEPRECATED = {
+    "register-dataset": "data register",
+    "preprocess-dataset": "data preprocess",
+    "register-model": "model register",
+    "build-sif": "model build-sif",
+    "gc": "maintain gc",
+    "rebuild-index": "maintain rebuild-index",
+    "mlflow-sync": "maintain mlflow-sync",
+    "evaluate": "eval",
+    "init-db": "init",
+}
+
+# Removed commands -> what to use instead (printed, exit 2; never silently dropped).
+REMOVED = {
+    "migrate-asset-registry": ("the catalog event log is the only registry; import "
+                               "legacy registries with `multiverse migrate [--dry-run]`"),
+    "slurm-submit": ("Slurm runs go through frozen jobs: "
+                     "`multiverse hpc submit MANIFEST --workdir DIR --scheduler slurm`"),
+}
+
+
+def _fingerprint_after_registration(argv: List[str]) -> None:
+    """R6: a newly registered dataset is fingerprinted straight away, so it is
+    strict-acceptable (``--no-fingerprint`` skips the hashing)."""
+    from .app.services import CatalogService
+    from .state_paths import resolve_state_root
+
+    slug = None
+    if "--slug" in argv[:-1]:
+        slug = argv[argv.index("--slug") + 1]
+    elif "--manifest" in argv[:-1]:
+        slug = Path(argv[argv.index("--manifest") + 1]).resolve().parent.name
+    if slug:
+        for r in CatalogService(resolve_state_root()).fingerprint([slug]):
+            if "error" in r:
+                print(f"note: not fingerprinted ({r['error']}); run `multiverse catalog "
+                      "fingerprint` once the processed file exists", file=sys.stderr)
+            else:
+                print(f"catalog: {r['slug']} content {r['digest']} n_obs={r['n_obs']}")
+
+
+def _resolve_new_tree(argv: List[str]) -> Optional[List[str]]:
+    """Map ``data register ...`` etc. onto the implementing command's argv."""
+    for key, target in NEW_TREE.items():
+        if tuple(argv[: len(key)]) == key:
+            rest = argv[len(key):]
+            return [*target, *rest] if isinstance(target, tuple) else [target, *rest]
+    return None
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     """Top-level entry point for the canonical ``multiverse`` command.
 
     Dispatches the first argument to a first-class command handler or, for
-    legacy runner/registration verbs, delegates to the runner CLI.
+    registration verbs, delegates to :mod:`multiverse.registration_cli`.
 
     Args:
         argv: Argument vector (defaults to ``sys.argv[1:]``).
@@ -1278,12 +1347,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not argv or argv[0] in {"-h", "--help"}:
         _print_usage()
         return 0 if argv else 2
+    mapped = _resolve_new_tree(argv)
+    if mapped is not None:
+        argv = mapped
+    elif argv[0] in DEPRECATED or argv[:2] == ["models", "register"]:
+        new = DEPRECATED.get(argv[0], "model register")
+        print(f"note: `multiverse {' '.join(argv[:2]) if argv[0] == 'models' else argv[0]}` "
+              f"is deprecated; use `multiverse {new}` (old name removed next release)",
+              file=sys.stderr)
     cmd = argv.pop(0)
     handler = COMMANDS.get(cmd)
     if handler is not None:
         return handler(argv)
+    if cmd in REMOVED:
+        print(f"error: `multiverse {cmd}` was removed in 0.3.0; {REMOVED[cmd]}", file=sys.stderr)
+        return 2
     if cmd in RUNNER_COMMANDS:
-        return _runner_cli_main(cmd, argv)
+        fingerprint = "--no-fingerprint" not in argv
+        argv = [a for a in argv if a != "--no-fingerprint"]
+        rc = _runner_cli_main(cmd, argv)
+        if rc == 0 and cmd == "register-dataset" and fingerprint:
+            _fingerprint_after_registration(argv)
+        return rc
     print(f"unknown command: {cmd}", file=sys.stderr)
     _print_usage()
     return 2
@@ -1294,8 +1379,12 @@ def _print_usage() -> None:
     print(
         "usage: multiverse <command> [options]\n"
         "\n"
+        "new names: data register|preprocess, model register|build|build-sif|wrap,\n"
+        "           maintain gc|rebuild-index|mlflow-sync, eval, init\n"
+        "           (the older names below still work for one release)\n"
+        "\n"
         "commands:\n"
-        "  run             execute a benchmark through the mvd-backed runner\n"
+        "  run             execute a benchmark through the mvd kernel (Slurm: see `hpc`)\n"
         "  register-dataset register a dataset manifest\n"
         "  register-model  register a model manifest\n"
         "  models          model registry/build commands\n"
@@ -1306,8 +1395,18 @@ def _print_usage() -> None:
         "  mlflow-sync     push an artifact bundle into MLflow\n"
         "  evaluate        run cohort evaluation in the multiverse-evaluate container\n"
         "  migrate-state-dir  move a pre-M1 state directory to the resolver location\n"
-        "  slurm-submit    submit one job through MvdSlurmExecutor (M4)\n"
-        "  build-sif       build an Apptainer SIF from a model's Dockerfile or Singularity.def",
+        "  build-sif       build an Apptainer SIF from a model's Dockerfile or Singularity.def\n"
+        "  manifest        convert v1 manifests to v2; plan (dry-run) a v2 manifest\n"
+        "  migrate         import legacy registries into the catalog event log\n"
+        "  daemon          start|status the long-lived kernel daemon\n"
+        "  runs            submit|list|show|cancel|hide runs via the daemon\n"
+        "  run-local       execute one frozen job in this allocation (HPC reference path)\n"
+        "  hpc             submit|collect frozen jobs via local/slurm schedulers\n"
+        "  catalog         list|verify|fingerprint the catalog binding log\n"
+        "  verify          check a bundle: integrity, identity grades, claim boundary\n"
+        "  bundle          export|import self-contained, verifiable bundles\n"
+        "  dev             check a model directory against contract v2 (no kernel)\n"
+        "  report          comparison tables (n=1 stamped) with CSV / LaTeX export",
         file=sys.stderr,
     )
 

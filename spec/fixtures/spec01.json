@@ -1,0 +1,125 @@
+{
+  "appendix_a": {
+    "eval_input_key_null_reference": "sha256:534b770f83ba446aad493c148c16dcf10f6ee3d15e8755ae950056e21fe3a59b",
+    "global_seed": 7,
+    "hardware_class": {
+      "cpu_only": {
+        "cpu": {
+          "isa_level": "x86-64-v3"
+        },
+        "gpu": null,
+        "gpu_count": 0,
+        "v": 1
+      },
+      "gpu": {
+        "cpu": {
+          "isa_level": "x86-64-v3"
+        },
+        "gpu": {
+          "cuda_rt": "12.4",
+          "driver": "550.54.15",
+          "model": "NVIDIA A100-SXM4-80GB"
+        },
+        "gpu_count": 2,
+        "v": 1
+      }
+    },
+    "job": {
+      "assets": [
+        {
+          "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "name": "weights"
+        }
+      ],
+      "dataset": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "hyperparameters": {
+        "batch_size": 32,
+        "learning_rate": "0.001"
+      },
+      "model": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "replicate_index": 0,
+      "split": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "task_type": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "job_id": "sha256:65b33d91f7acfef03d6d6a5d7bba4de2da4808d29bba1ed4207576a929a88b12",
+    "model_input_key": {
+      "cpu_only": "sha256:db5119218a5731c25a7b4f66dfb3837d209d4c551a1ada4bf6d1929bbef04c64",
+      "gpu": "sha256:2e13a6d25ea30fa1723653fb199f5aeeab1954549e8712d25af190ec3ba374bd",
+      "job_spec_digest": "sha256:3384a109397b009da2387be811614891c8e887748de1eb61015fc9a8b376c238"
+    },
+    "seeds": {
+      "generic": 17968326925390214253,
+      "numpy": 3388470011,
+      "python_random": 12007953870152488972,
+      "pythonhashseed": 513422672,
+      "torch": 4872232179490027073
+    },
+    "stratum_key": "sha256:017ab433246644369d4215dfa65db9c1a4e5c619f46868f4f9fb96265bb3a6e2"
+  },
+  "blob_digest": {
+    "digest": "sha256:556a71b43bb411e3b11b3d7a4c2c11fd7d402643757d371638a4c9c2dfa1b753",
+    "input_utf8": "multiverse"
+  },
+  "decimals": {
+    "-0.0": "0",
+    "0.10": "0.1",
+    "1.0": "1",
+    "1E-8": "0.00000001",
+    "1e-1": "0.1"
+  },
+  "jcs": {
+    "bytes": "{\"A\":true,\"a\":null,\"b\":[1,\"x\"]}",
+    "input": {
+      "A": true,
+      "a": null,
+      "b": [
+        1,
+        "x"
+      ]
+    }
+  },
+  "seed_table_negative": {
+    "exponent": {
+      "generic": "5",
+      "numpy": "3",
+      "python_random": "2",
+      "pythonhashseed": "1e3",
+      "torch": "4"
+    },
+    "json_number": {
+      "generic": "5",
+      "numpy": "3",
+      "python_random": "2",
+      "pythonhashseed": 1,
+      "torch": "4"
+    },
+    "leading_zero": {
+      "generic": "5",
+      "numpy": "3",
+      "python_random": "2",
+      "pythonhashseed": "01",
+      "torch": "4"
+    },
+    "missing_consumer": {
+      "numpy": "3",
+      "python_random": "2",
+      "pythonhashseed": "1",
+      "torch": "4"
+    },
+    "too_wide": {
+      "generic": "5",
+      "numpy": "3",
+      "python_random": "2",
+      "pythonhashseed": "4294967296",
+      "torch": "4"
+    },
+    "torch_mask": {
+      "generic": "5",
+      "numpy": "3",
+      "python_random": "2",
+      "pythonhashseed": "1",
+      "torch": "9223372036854775808"
+    }
+  },
+  "spec": "SPEC-01 draft 0.2"
+}

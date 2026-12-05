@@ -57,6 +57,7 @@ class RunRecord:
     artifact_dir: Optional[str] = None
     workspace_dir: Optional[str] = None
     options: Dict[str, Any] = field(default_factory=dict)
+    hidden: bool = False
     projections: Dict[str, str] = field(
         default_factory=lambda: {
             "mlflow": "TRACKING_NOT_CONFIGURED",
@@ -78,6 +79,7 @@ class RunRecord:
             "submitted_wall_iso": self.submitted_wall_iso,
             "projections": dict(self.projections),
             "options": dict(self.options),
+            "hidden": self.hidden,
         }
 
 

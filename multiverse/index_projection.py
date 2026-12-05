@@ -18,11 +18,11 @@ needs to be obvious. ``from multiverse.index_projection import
 get_run`` makes the read-mostly contract part of the import line.
 
 Out of scope here:
-* Datasets and models metadata. Those live in
-  :mod:`multiverse.registry_db` because they are user-supplied
-  registrations, not derivations of the journal. The naming makes the
-  distinction explicit: this module is the *projection* of in-kernel
-  state; :mod:`registry_db` is the *registry* of user-managed assets.
+* Datasets and models metadata. Those live in the catalog event log
+  (:mod:`multiverse.catalog`) because they are user-supplied
+  registrations, not derivations of the journal: this module is the
+  *projection* of in-kernel state; the catalog is the *registry* of
+  user-managed assets.
 """
 
 from __future__ import annotations

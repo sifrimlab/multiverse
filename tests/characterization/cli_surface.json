@@ -1,0 +1,331 @@
+{
+  "run": [
+    "--accept-degraded",
+    "--backend",
+    "--dry-run",
+    "--evaluate",
+    "--experimental",
+    "--failed-only",
+    "--help",
+    "--manifest",
+    "--no-build",
+    "--old-runner",
+    "--output",
+    "--seed",
+    "--simple",
+    "--skip-completed",
+    "--state-root",
+    "--strict",
+    "--validators"
+  ],
+  "register-dataset": [
+    "--help",
+    "--manifest",
+    "--slug",
+    "--update"
+  ],
+  "preprocess-dataset": [
+    "--help",
+    "--manifest",
+    "--slug"
+  ],
+  "register-model": [
+    "--build",
+    "--help",
+    "--manifest",
+    "--set-sif-path",
+    "--slug"
+  ],
+  "init-db": [
+    "--help"
+  ],
+  "models": [
+    "--help"
+  ],
+  "models register": [
+    "--build",
+    "--help",
+    "--manifest",
+    "--slug"
+  ],
+  "models build": [
+    "--help",
+    "--manifest",
+    "--slug"
+  ],
+  "migrate-asset-registry": [],
+  "doctor": [
+    "--apptainer-sif",
+    "--backend",
+    "--deep-slurm",
+    "--help",
+    "--json",
+    "--repair-health-probes",
+    "--root",
+    "--slurm-smoke-partition",
+    "--state-root",
+    "--wrap"
+  ],
+  "rebuild-index": [
+    "--db",
+    "--help",
+    "--no-truncate",
+    "--state-root",
+    "--store-root",
+    "--verify"
+  ],
+  "gc": [
+    "--apply",
+    "--apply-to-promoted",
+    "--dry-run",
+    "--help",
+    "--no-export-required",
+    "--retention-cancelled",
+    "--retention-failed",
+    "--retention-quarantine",
+    "--store-root"
+  ],
+  "mlflow-sync": [
+    "--bundle",
+    "--experiment",
+    "--help",
+    "--json",
+    "--tracking-uri"
+  ],
+  "evaluate": [
+    "--all-members",
+    "--backend",
+    "--cohort",
+    "--force",
+    "--force-build",
+    "--help",
+    "--image",
+    "--no-build",
+    "--output"
+  ],
+  "migrate-state-dir": [
+    "--apply",
+    "--from",
+    "--help",
+    "--to"
+  ],
+  "build-sif": [
+    "--force",
+    "--from-digest",
+    "--help",
+    "--manifest",
+    "--method",
+    "--output-dir",
+    "--slug",
+    "--state-root"
+  ],
+  "manifest": [
+    "--help"
+  ],
+  "manifest convert": [
+    "--help",
+    "--output"
+  ],
+  "manifest plan": [
+    "--backend",
+    "--help",
+    "--state-root"
+  ],
+  "manifest template": [
+    "--help",
+    "--task"
+  ],
+  "migrate": [
+    "--dry-run",
+    "--help",
+    "--legacy-asset-db",
+    "--legacy-state-db",
+    "--state-root"
+  ],
+  "daemon start": [
+    "--accept-degraded",
+    "--backend",
+    "--help",
+    "--state-root"
+  ],
+  "daemon status": [
+    "--help",
+    "--state-root"
+  ],
+  "runs submit": [
+    "--backend",
+    "--help",
+    "--skip-completed",
+    "--state-root",
+    "--strict"
+  ],
+  "runs list": [
+    "--all",
+    "--help",
+    "--state",
+    "--state-root"
+  ],
+  "runs show": [
+    "--help",
+    "--state-root"
+  ],
+  "runs cancel": [
+    "--help",
+    "--state-root"
+  ],
+  "runs hide": [
+    "--help",
+    "--reason",
+    "--state-root"
+  ],
+  "run-local": [
+    "--apptainer",
+    "--help",
+    "--result",
+    "--stage-dir",
+    "--state-root"
+  ],
+  "hpc submit": [
+    "--accept-degraded",
+    "--account",
+    "--apptainer",
+    "--clusters",
+    "--cpus-per-task",
+    "--experimental",
+    "--gpus",
+    "--help",
+    "--max-inflight",
+    "--mem-gb",
+    "--partition",
+    "--qos",
+    "--scheduler",
+    "--stage-dir",
+    "--state-root",
+    "--time-minutes",
+    "--workdir"
+  ],
+  "hpc collect": [
+    "--help",
+    "--workdir"
+  ],
+  "catalog list": [
+    "--help",
+    "--provisional",
+    "--state-root"
+  ],
+  "catalog verify": [
+    "--help",
+    "--state-root"
+  ],
+  "catalog fingerprint": [
+    "--help",
+    "--state-root"
+  ],
+  "data register": [
+    "--help",
+    "--manifest",
+    "--slug",
+    "--update"
+  ],
+  "data preprocess": [
+    "--help",
+    "--manifest",
+    "--slug"
+  ],
+  "model register": [
+    "--build",
+    "--help",
+    "--manifest",
+    "--set-sif-path",
+    "--slug"
+  ],
+  "model build": [
+    "--help",
+    "--manifest",
+    "--slug"
+  ],
+  "model build-sif": [
+    "--force",
+    "--from-digest",
+    "--help",
+    "--manifest",
+    "--method",
+    "--output-dir",
+    "--slug",
+    "--state-root"
+  ],
+  "maintain gc": [
+    "--apply",
+    "--apply-to-promoted",
+    "--dry-run",
+    "--help",
+    "--no-export-required",
+    "--retention-cancelled",
+    "--retention-failed",
+    "--retention-quarantine",
+    "--store-root"
+  ],
+  "maintain rebuild-index": [
+    "--db",
+    "--help",
+    "--no-truncate",
+    "--state-root",
+    "--store-root",
+    "--verify"
+  ],
+  "maintain mlflow-sync": [
+    "--bundle",
+    "--experiment",
+    "--help",
+    "--json",
+    "--tracking-uri"
+  ],
+  "eval": [
+    "--all-members",
+    "--backend",
+    "--cohort",
+    "--force",
+    "--force-build",
+    "--help",
+    "--image",
+    "--no-build",
+    "--output"
+  ],
+  "init": [
+    "--help"
+  ],
+  "verify": [
+    "--help",
+    "--json",
+    "--require-strict"
+  ],
+  "bundle export": [
+    "--help",
+    "--output"
+  ],
+  "bundle import": [
+    "--help",
+    "--to"
+  ],
+  "dev": [
+    "--help",
+    "--run",
+    "--timeout"
+  ],
+  "report": [
+    "--csv",
+    "--help",
+    "--latex",
+    "--launch",
+    "--output"
+  ],
+  "model wrap": [
+    "--env",
+    "--help",
+    "--name",
+    "--omics",
+    "--output",
+    "--script",
+    "--version"
+  ]
+}

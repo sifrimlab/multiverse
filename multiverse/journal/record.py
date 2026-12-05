@@ -44,6 +44,11 @@ class JournalKind(str, Enum):
     ARTIFACT_MANIFEST_COMMIT = "ARTIFACT_MANIFEST_COMMIT"
     RECOVERY_NOTE = "RECOVERY_NOTE"
     PROJECTION_STATUS = "PROJECTION_STATUS"
+    RUN_TOMBSTONED = "RUN_TOMBSTONED"
+    LEGACY_IMPORT = "LEGACY_IMPORT"
+    """A pre-kernel run imported from the legacy ``runs`` table (APP §3.6).
+    Degraded provenance; projected as ``LEGACY_<status>``, never as a kernel run."""
+    """User hid a terminal run (APP-LAYER-REDESIGN §3.4). Artifacts untouched."""
 
 
 @dataclass

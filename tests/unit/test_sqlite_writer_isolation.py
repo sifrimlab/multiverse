@@ -6,8 +6,9 @@ permitted writers are:
 
 * ``multiverse/index/`` — kernel projection (SqliteIndex)
 * ``multiverse/index_projection.py`` — read-only facade (no mutations)
-* ``multiverse/asset_registry.py`` — user-managed dataset/model tables
-* ``multiverse/registry_db.py`` — legacy shim (kept for compat)
+
+The dataset/model catalog is a JSONL event log (``multiverse/catalog``), not
+SQL; the legacy registry modules were deleted in 0.3.0.
 
 Any other file that embeds ``INSERT INTO``, ``UPDATE ... SET``,
 ``DELETE FROM``, or ``CREATE TABLE`` is in violation of the invariant.
@@ -32,9 +33,6 @@ _MULTIVERSE_ROOT = Path(__file__).parent.parent.parent / "multiverse"
 _ALLOWED_WRITER_PATTERNS = {
     "index",  # multiverse/index/ package
     "index_projection",  # multiverse/index_projection.py
-    "asset_registry",  # multiverse/asset_registry.py
-    "registry_db",  # multiverse/registry_db.py (legacy shim)
-    "models_ingest",  # multiverse/models_ingest.py — model registration (user asset)
 }
 
 # SQL mutation keywords that must not appear in disallowed files.
@@ -55,7 +53,7 @@ def _is_allowed(rel_path: Path) -> bool:
     # multiverse/index/... (any file inside the index package)
     if len(parts) >= 2 and parts[0] == "multiverse" and parts[1] == "index":
         return True
-    # multiverse/index_projection.py, asset_registry.py, registry_db.py
+    # multiverse/index_projection.py
     if len(parts) == 2 and parts[0] == "multiverse":
         stem = Path(parts[1]).stem
         return stem in _ALLOWED_WRITER_PATTERNS
@@ -111,8 +109,7 @@ def test_no_raw_sql_mutations_outside_designated_writers() -> None:
     DELETE/CREATE TABLE SQL strings.
 
     If this test fails, either:
-    1. Move the SQL to ``multiverse/index/sqlite_index.py`` or
-       ``multiverse/asset_registry.py`` (preferred), OR
+    1. Move the SQL to ``multiverse/index/sqlite_index.py`` (preferred), OR
     2. Add the file to ``_ALLOWED_WRITER_PATTERNS`` with a justification.
     """
     violations = _collect_violations()

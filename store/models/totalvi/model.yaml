@@ -1,0 +1,17 @@
+name: TotalVI
+version: 1.0.0
+contract_version: 2.0.0
+contract_status: v2-provisional
+supported_omics:
+  - rna
+  - adt
+runtime:
+  image: multiverse-totalvi:1.0.0
+hyperparameters_schema: store/models/totalvi/hyperparameters.schema.json
+build:
+  context: ../../..
+  dockerfile: store/models/totalvi/container/Dockerfile
+apptainer:
+  build_from: def_file
+  def_file: store/models/totalvi/container/Singularity.def
+  gpu_required: true

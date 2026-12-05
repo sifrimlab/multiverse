@@ -33,15 +33,27 @@ If the MLflow service is itself running inside Docker (the default after `make s
 
 If your MLflow server is bound to `127.0.0.1` only on the host, start it with `--host 0.0.0.0` so the gateway can route container traffic.
 
+### Without a server (clusters)
+
+`multiverse maintain mlflow-sync --bundle <dir>` also works against a SQLite
+store, with no MLflow server: `MLFLOW_TRACKING_URI=sqlite:////path/mlflow.db`.
+New experiments then keep their artifacts in `artifacts/` next to the
+database (MLflow's own default is `./mlruns` in the current directory), or in
+`$MULTIVERSE_MLFLOW_ARTIFACTS` when set. Each synced run carries the
+hyperparameters the container received (schema defaults included), its
+model, version and seed, logged only when they match the bundle's
+`params_hash`. The first sync creates the database, which takes minutes on
+Lustre; later syncs take about 30 s each, mostly MLflow's import.
+
 ## Optuna Study Model
 
-When a manifest specifies `globals.run_gridsearch: true`, `multiverse/runner/tuner.py` creates one Optuna study per job. Studies are persisted to `store/optuna.db` and surfaced in the Optuna Dashboard.
+A manifest job with a `sweep:` block (v1: `mode: sweep`) gets one Optuna study, driven by `multiverse/sweep.py`; every trial runs as an identified job (its own job id and seeds). Studies are persisted to `<state root>/optuna.db` unless `sweep.storage` names another Optuna storage URI; set `sweep.storage: sqlite:///store/optuna.db` to show a study in the compose Optuna Dashboard.
 
 | Concept | Where it lives |
 |---|---|
-| Study name | `<experiment_name>__<dataset_slug>__<model_slug>` |
-| Trial parameters | Sampled from the model's hyperparameter schema; sweepable fields are flagged `x-sweepable: true`. |
-| Trial metric | Configured via `globals.metrics`; defaults to a primary bio-conservation metric. |
+| Study name | `<experiment>_<job name>` |
+| Trial parameters | Sampled from `sweep.space` (`int`/`float` with `low`, `high`, optional `log`; `categorical` with `choices`). |
+| Trial metric | `sweep.metric`, a dotted key into the trial bundle's metrics (e.g. `model_metrics.explained`); a missing key prunes the trial. |
 | Pruning | MedianPruner by default; configurable per-job in future releases. |
 
 Each trial also logs to MLflow as a child of the study's parent run, so the same numerical comparison is available in either UI.
@@ -75,5 +87,5 @@ Inside a model container, the SDK's `EpochLogger` will log a warning and fall ba
 | `Analysis` tab is blank | Service not running. | `make services-up`; check `make status`. |
 | MLflow has no entry for a successful run | Container could not reach the tracking server. | Confirm `MLFLOW_TRACKING_URI` resolves from inside the container. |
 | Duplicate runs in MLflow | A model container opened its own run instead of attaching to `MLFLOW_RUN_ID`. | Use `EpochLogger` from `multiverse.worker`; do not call `mlflow.start_run()` directly in container code. |
-| Optuna Dashboard empty | No study has been created yet. | Run a manifest with `run_gridsearch: true`. |
+| Optuna Dashboard empty | No study in `store/optuna.db`. | Run a manifest job with a `sweep:` block and `sweep.storage: sqlite:///store/optuna.db`. |
 | `store/mlflow.db-wal` growing large | Many concurrent writes. | Expected during heavy benchmarking; SQLite checkpoints periodically. |

@@ -20,8 +20,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from .health_probes import (CleanupResult, LeakInventoryResult, ProbeOutcome,
-                            ProbeReport)
+from .health_probes import CleanupResult, LeakInventoryResult, ProbeOutcome, ProbeReport
 
 _CANDIDATE_BINS: Dict[str, List[str]] = {
     "docker": ["docker"],
@@ -107,23 +106,30 @@ def check_engine(name: str, *, deep: bool = False) -> EngineCheck:
     )
 
 
-def probe_container_engines(*, deep: bool = False) -> ProbeReport:
+def probe_container_engines(
+    *, deep: bool = False, required_backend: str = "any"
+) -> ProbeReport:
     """Aggregate per-engine availability into one doctor probe report.
 
-    The probe always *passes* (it's diagnostic, not gating). The detail
-    string carries the per-engine availability so callers can decide
-    what to gate on.
+    The probe fails when no complete execution path is available, or when the
+    explicitly required backend is incomplete. Slurm readiness requires
+    Apptainer plus ``sbatch``, ``sacct``, and ``scancel``.
 
     Args:
         deep: Forwarded to :func:`check_engine`; when True each present
             binary is invoked with ``--version``.
+        required_backend: ``any`` (at least one complete path), ``docker``, or
+            ``slurm``.
 
     Returns:
         A :class:`ProbeReport` named ``engines.container_backends`` whose
         ``detail`` summarises which engines are available and, for Slurm,
         any missing companion binaries.
     """
+    if required_backend not in {"any", "docker", "slurm"}:
+        raise ValueError(f"unknown required backend: {required_backend!r}")
     checks = [check_engine(name, deep=deep) for name in _CANDIDATE_BINS]
+    by_name = {check.name: check for check in checks}
     available = [c.name for c in checks if c.available]
     parts = []
     for c in checks:
@@ -150,9 +156,25 @@ def probe_container_engines(*, deep: bool = False) -> ProbeReport:
     if available:
         detail = f"available={','.join(available)} | " + detail
 
+    docker_ready = by_name["docker"].available
+    slurm_companions_ready = all(shutil.which(name) for name in ("sacct", "scancel"))
+    slurm_ready = (
+        by_name["apptainer"].available
+        and by_name["slurm"].available
+        and slurm_companions_ready
+    )
+    if required_backend == "docker":
+        ready = docker_ready
+    elif required_backend == "slurm":
+        ready = slurm_ready
+    else:
+        ready = docker_ready or slurm_ready
+    if not ready:
+        detail = f"required_backend={required_backend} not ready | {detail}"
+
     return ProbeReport(
         name="engines.container_backends",
-        probe=ProbeOutcome.PASS,
+        probe=ProbeOutcome.PASS if ready else ProbeOutcome.FAIL,
         cleanup=CleanupResult.CLEAN,
         leak=LeakInventoryResult.NONE,
         leak_count=0,
