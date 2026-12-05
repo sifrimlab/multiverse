@@ -1,0 +1,17 @@
+name: Cobolt
+version: 1.0.0
+contract_version: 2.0.0
+contract_status: v2-provisional
+supported_omics:
+  - rna
+  - atac
+runtime:
+  image: multiverse-cobolt:1.0.0
+hyperparameters_schema: store/models/cobolt/hyperparameters.schema.json
+build:
+  context: ../../..
+  dockerfile: store/models/cobolt/container/Dockerfile
+apptainer:
+  build_from: def_file
+  def_file: store/models/cobolt/container/Singularity.def
+  gpu_required: true

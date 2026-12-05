@@ -210,6 +210,69 @@ def test_evaluate_cohort_benchmark_exception_isolated(tmp_path, fake_heavy, monk
     assert "scib exploded" in results[0].error["message"]
 
 
+def test_evaluate_cohort_skipped_when_no_metric_family_applies(
+    tmp_path, fake_heavy, monkeypatch
+):
+    """A member whose benchmark was skipped (no usable batch/cell-type label)
+    is finalized as ``skipped`` with the N/A reason — not ``evaluation_failed``
+    (issues #34 / #42)."""
+    members = [
+        {"member_id": "m1", "dataset_slug": "ds1", "model_slug": "pca",
+         "dataset_path_resolved": str(tmp_path / "ds1.h5mu"), "batch_key": "b",
+         "label_key": "ct", "artifact_dir": "/art/m1", "job": {"omics_available": ["rna"]}},
+    ]
+
+    class SkippingEvaluator:
+        def __init__(self, *a, **k):
+            self.member_latent_key = {"m1": "X_m1"}
+            self.member_preflight = {}
+            self.skipped_reason = None
+
+        def load_embeddings(self):
+            pass
+
+        def evaluate_models(self, batch_key, label_key):
+            # Mirror the real evaluator: no family applied → empty metrics plus a
+            # recorded reason.
+            self.skipped_reason = "no scIB metric family is applicable (...); metrics reported N/A"
+            return {}
+
+    monkeypatch.setattr(ev, "Evaluator", SkippingEvaluator)
+    results = ev.evaluate_cohort(_config(tmp_path, members))
+    assert results[0].status == r.EVAL_STATUS_SKIPPED
+    assert "N/A" in results[0].reason
+    # A skip is not an error, so no structured error payload is attached.
+    assert results[0].error is None
+
+
+def test_evaluate_cohort_empty_metrics_without_reason_is_failure(
+    tmp_path, fake_heavy, monkeypatch
+):
+    """Empty metrics with no skip reason is still a real failure (guards the
+    distinction from the skipped-N/A path)."""
+    members = [
+        {"member_id": "m1", "dataset_slug": "ds1", "model_slug": "pca",
+         "dataset_path_resolved": str(tmp_path / "ds1.h5mu"), "batch_key": "b",
+         "label_key": "ct", "artifact_dir": "/art/m1", "job": {"omics_available": ["rna"]}},
+    ]
+
+    class EmptyEvaluator:
+        def __init__(self, *a, **k):
+            self.member_latent_key = {"m1": "X_m1"}
+            self.member_preflight = {}
+            self.skipped_reason = None
+
+        def load_embeddings(self):
+            pass
+
+        def evaluate_models(self, batch_key, label_key):
+            return {}  # no metrics, no skip reason → genuine extraction failure
+
+    monkeypatch.setattr(ev, "Evaluator", EmptyEvaluator)
+    results = ev.evaluate_cohort(_config(tmp_path, members))
+    assert results[0].status == r.EVAL_STATUS_EVALUATION_FAILED
+
+
 def test_evaluate_cohort_missing_dataset(tmp_path, monkeypatch):
     members = [
         {"member_id": "m1", "dataset_slug": "ds1", "model_slug": "pca",

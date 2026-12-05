@@ -1,0 +1,21 @@
+# The MLflow UI/server as an Apptainer SIF: the Apptainer-mode twin of
+# mlflow.Dockerfile. Built from the checkout root (the GUI does that):
+#   apptainer build multiverse-mlflow-3.12.0.sif docker-env/mlflow.def
+# Run with HOST/PORT/DB_PATH/ARTIFACT_ROOT in the environment (see the
+# entrypoint); Apptainer shares the host network.
+Bootstrap: docker
+From: python:3.12-slim
+
+%files
+    docker-env/entrypoint-mlflow.sh /entrypoint.sh
+
+%post
+    pip install --no-cache-dir "mlflow==3.12.0"
+    chmod 0755 /entrypoint.sh
+
+%runscript
+    exec /entrypoint.sh "$@"
+
+%labels
+    org.multiverse.service mlflow
+    org.multiverse.mlflow_version 3.12.0

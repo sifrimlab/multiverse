@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 
 from .epoch_logger import sanitize_nan_inf
-from .io import load_config
+from .io import load_config, neighbors_with_fallback
 from .logging import get_logger
 
 logger = get_logger(__name__)
@@ -125,11 +125,8 @@ class ModelFactory:
         import scanpy as sc  # type: ignore[import-untyped]
 
         try:
-            sc.pp.neighbors(
-                self.dataset,
-                use_rep=self.latent_key,
-                random_state=self.umap_random_state,
-            )
+            neighbors_with_fallback(sc, self.dataset, use_rep=self.latent_key,
+                       random_state=self.umap_random_state)
 
             sc.tl.umap(self.dataset, random_state=self.umap_random_state)
 
@@ -204,3 +201,4 @@ class ModelFactory:
     def evaluate_model(self):
         """Abstract method for evaluating the model. Subclasses must implement this."""
         logger.info("Evaluating the model.")
+

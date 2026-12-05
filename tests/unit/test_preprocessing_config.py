@@ -53,52 +53,50 @@ def test_model_manifest_preprocessing_optional():
 
 
 # ---------------------------------------------------------------------------
-# Simple-mode manifest parsing
+# Manifest parsing (v2; the simple-mode manifest parser was removed in 0.3.0)
 # ---------------------------------------------------------------------------
 
 
-def _simple_manifest_text(preprocessing_yaml: str = "") -> str:
+def _v2_manifest(preprocessing_yaml: str = "") -> str:
     return (
-        "schema_version: '1'\n"
+        "schema_version: 2\n"
+        "experiment: e\n"
         "jobs:\n"
         "  - name: demo\n"
-        "    model:\n"
-        "      slug: pca\n"
-        "      image: multiverse-pca:1.0.0\n"
-        "    dataset:\n"
-        "      slug: ds\n"
-        "      path: /tmp/data.h5mu\n"
-        "      n_obs: 10\n"
+        "    model: {slug: pca, image: 'multiverse-pca:1.0.0'}\n"
+        "    dataset: {slug: ds, path: /tmp/data.h5mu, n_obs: 10}\n"
         f"{preprocessing_yaml}"
     )
 
 
-def test_simple_job_parses_preprocessing():
-    from multiverse.simple.manifest import parse_simple_manifest
+def _plan_job(text: str):
+    from multiverse.app.manifest import parse_text
+    from multiverse.app.plan import EmptyCatalog, build_plan
 
-    text = _simple_manifest_text(
+    parsed = parse_text(text)
+    assert parsed.ok, parsed.errors
+    return build_plan(parsed.manifest, EmptyCatalog()).jobs[0]
+
+
+def test_manifest_job_parses_preprocessing():
+    job = _plan_job(_v2_manifest(
         "    preprocessing:\n"
         "      n_top_genes: 500\n"
         "      log_normalization: false\n"
-    )
-    manifest = parse_simple_manifest(text)
-    job = manifest.jobs[0]
+    ))
     assert job.preprocessing == {"n_top_genes": 500, "log_normalization": False}
 
 
-def test_simple_job_preprocessing_defaults_none():
-    from multiverse.simple.manifest import parse_simple_manifest
-
-    manifest = parse_simple_manifest(_simple_manifest_text())
-    assert manifest.jobs[0].preprocessing is None
+def test_manifest_job_preprocessing_defaults_none():
+    assert _plan_job(_v2_manifest()).preprocessing is None
 
 
-def test_simple_job_preprocessing_must_be_mapping():
-    from multiverse.simple.manifest import (SimpleManifestError,
-                                            parse_simple_manifest)
+def test_manifest_job_preprocessing_must_be_mapping():
+    from multiverse.app.manifest import parse_text
 
-    with pytest.raises(SimpleManifestError, match="preprocessing must be a mapping"):
-        parse_simple_manifest(_simple_manifest_text("    preprocessing: 5\n"))
+    parsed = parse_text(_v2_manifest("    preprocessing: 5\n"))
+    assert not parsed.ok
+    assert any("preprocessing" in e.field for e in parsed.errors)
 
 
 # ---------------------------------------------------------------------------

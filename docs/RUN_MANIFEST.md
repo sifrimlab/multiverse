@@ -13,6 +13,7 @@ A manifest is the single artifact a reader needs in order to reproduce a benchma
 ```yaml
 globals:
   experiment_name: <slug>
+  backend: docker              # or slurm
   random_seed: 42
   run_user_params: true
   run_gridsearch: false
@@ -31,6 +32,9 @@ jobs:
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `experiment_name` | string (alphanum + `-`) | yes | Used as the run grouping label and, when projection sync is enabled, the MLflow experiment name. |
+| `backend` | `docker` or `slurm` | no | Execution backend. Defaults to Docker; overridden by CLI `--backend`. Slurm resolves registered SIF paths and skips Docker image probes. |
+| `accept_degraded` | boolean | no | Slurm image-provenance opt-in. Set `true` only for a SIF without a recorded OCI source digest. Defaults to `false`. |
+| `slurm` | object | for Slurm deployments | Default scheduling fields such as `partition`, `account`, `qos`, `time_minutes`, `mem_gb`, `cpus_per_task`, and `gpus`; jobs may override them. |
 | `random_seed` | integer | yes | Propagated into every `job_spec.json`. Containers must apply this seed before any stochastic call. |
 | `run_user_params` | boolean | yes | When `true`, the runner uses the parameters in each `jobs[].model_params` block. When `false`, the runner uses each model's registered defaults. |
 | `run_gridsearch` | boolean | yes | When `true`, each job becomes an Optuna study with the parameter distributions defined in the model's hyperparameter schema. |
@@ -45,7 +49,7 @@ Each list entry is one dataset × model run.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `dataset_slug` | string | yes | Slug of a dataset registered in the `datasets` table. |
-| `model_name` | string | yes | Display name of a registered model (`PCA`, `MOFA`, `MultiVI`, `Mowgli`, `Cobolt`, `TotalVI`). |
+| `model_name` | string | yes | Display name of a registered model (`PCA`, `MOFA`, `MOFA-Cpu`, `MultiVI`, `Mowgli`, `Cobolt`, `TotalVI`). |
 | `model_params` | object | no when `run_user_params: false` | Key-value parameter map validated against the model's JSON schema. |
 | `gpu` | boolean | no | Request GPU access for this job. GPU is **opt-in** and defaults to `false`; it is honored only when a GPU is actually available on the host (otherwise the container runs on CPU). |
 | `mem_limit` | string | no | Docker memory limit for this job (e.g. `"32g"`). Defaults to the model's `resources.memory_limit`. |
@@ -98,6 +102,21 @@ jobs:
       umap_random_state: 42
       umap_color_type: cell_type
       random_state: 42
+```
+
+For Docker-free execution, add this globals block and ensure each registered
+model has a built `sif_path`:
+
+```yaml
+globals:
+  backend: slurm
+  accept_degraded: true  # only for locally built/unverified SIFs
+  slurm:
+    partition: cpu
+    time_minutes: 120
+    mem_gb: 32
+    cpus_per_task: 8
+    gpus: 0
 ```
 
 ## Lifecycle

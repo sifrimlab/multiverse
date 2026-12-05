@@ -1,45 +1,12 @@
-"""Unit tests for the Apptainer engine adapters (STRATEGY M2)."""
+"""InMemoryApptainerEngine (the fake) and the SIF witness digest."""
 
 from __future__ import annotations
 
 import pytest
 
-from multiverse.apptainer import (InMemoryApptainerEngine, classify_image_ref,
-                                  compute_sif_digest)
-from multiverse.apptainer.images import ApptainerImageKind
+from multiverse.apptainer import InMemoryApptainerEngine, compute_sif_digest
 from multiverse.docker_supervisor.client import ContainerEngine, ContainerState
 from multiverse.docker_supervisor.errors import NoSuchContainerError
-
-pytestmark = pytest.mark.control_plane
-
-
-# ---------------------------------------------------------------------------
-# image classification
-# ---------------------------------------------------------------------------
-
-
-def test_classify_oci_registry():
-    ref = classify_image_ref("docker://registry/foo:tag")
-    assert ref.kind is ApptainerImageKind.OCI_REGISTRY
-    assert ref.locator == "docker://registry/foo:tag"
-
-
-def test_classify_sif_file_by_extension(tmp_path):
-    sif = tmp_path / "x.sif"
-    sif.write_bytes(b"sif")
-    ref = classify_image_ref(str(sif))
-    assert ref.kind is ApptainerImageKind.SIF_FILE
-
-
-def test_classify_bare_tag_falls_back_to_docker_daemon():
-    ref = classify_image_ref("myimage:v1")
-    assert ref.kind is ApptainerImageKind.DOCKER_DAEMON
-    assert ref.locator == "docker-daemon://myimage:v1"
-
-
-def test_classify_empty_rejected():
-    with pytest.raises(ValueError):
-        classify_image_ref("")
 
 
 # ---------------------------------------------------------------------------

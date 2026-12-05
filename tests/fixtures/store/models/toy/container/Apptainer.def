@@ -1,0 +1,22 @@
+# HPC build route for the toy fixture model, for hosts without Docker:
+#
+#   apptainer build toy.sif tests/fixtures/store/models/toy/container/Apptainer.def
+#
+# Mirrors ./Dockerfile. A SIF built from a .def has no ``built_from`` OCI digest,
+# so it runs DEGRADED (ADR 0002) — fine for equivalence checks that compare
+# outputs (payload digests), not provenance. The canonical route stays the OCI
+# image (Dockerfile) with the SIF derived from its digest.
+#
+# Run from this directory, or use the absolute path: %files is relative to the
+# working directory of `apptainer build`.
+Bootstrap: docker
+From: python:3.11-slim
+
+%files
+    run.py /app/run.py
+
+%post
+    pip install --no-cache-dir "numpy<3" "h5py<4"
+
+%runscript
+    exec python /app/run.py "$@"

@@ -1,5 +1,9 @@
 # Getting Started
 
+> **Slurm + Apptainer:** `multiverse hpc submit` passed the local-vs-Slurm
+> equivalence check on a real cluster (`RELEASING.md`). CI runs the same path
+> with a local scheduler, not real Slurm. Docker is the default backend.
+
 This tutorial walks through a first multiverse benchmark, from a Jupyter-prepared object to a model embedding you can inspect again in Scanpy. The guiding idea is to keep the biology in your notebook and let multiverse handle the repeatable execution between curation and interpretation.
 
 ## What You Will Do
@@ -13,28 +17,54 @@ This tutorial walks through a first multiverse benchmark, from a Jupyter-prepare
 
 ## Before You Start
 
-Install dependencies, initialize the registry, optionally start observability services, then launch the GUI:
+Choose a runtime and initialize the registry. Docker is optional when the
+Slurm + Apptainer backend is used.
+
+Docker workstation:
 
 ```bash
-make bootstrap      # uv sync --group dev + init registry + register built-in models
+make bootstrap-docker
 make register-all-datasets # add all the datasets
 make services-up    # optional: MLflow on :25000, Optuna Dashboard on :28080
-make setup          # optional: GUI and ML model wrapper extras (Streamlit, Scanpy, scvi-tools)
+make setup-docker   # optional: GUI and host evaluation
 make build-evaluate # optional: prebuild the evaluation image used by Evaluate
 make gui            # Streamlit on :28501
 ```
 
-Open `http://localhost:28501` (or the `STREAMLIT_PORT` in `.env`). You do not need to run `docker` commands by hand during normal use; the mvd-backed runner manages model containers on your behalf.
+Slurm + Apptainer without Docker:
+
+```bash
+make bootstrap-apptainer
+make register-all-datasets
+make setup                  # optional: GUI and host-native evaluation
+make build-sif slug=pca     # defaults to --method def-file
+make gui
+```
+
+Before launching, `uv run multiverse doctor --backend slurm` checks that the
+complete Slurm + Apptainer path is present. To run MLflow and Optuna without a
+Docker daemon, run `make setup-services`, then start `make mlflow-host` and
+`make optuna-host` in separate terminals.
+
+Slurm runs go through `multiverse hpc submit` (below): each job is frozen on
+the submitting host and runs the registered SIF in its own allocation. Set
+`accept_degraded: true` in the manifest (or pass `--accept-degraded`) only when
+intentionally using a locally built SIF without OCI provenance.
+
+Open `http://localhost:28501` (or the `STREAMLIT_PORT` in `.env`).
 
 The same setup can be driven directly through the canonical CLI:
 
 ```bash
-uv run multiverse init-db
-uv run multiverse register-model --slug pca
-uv run multiverse register-model --slug multivi
-uv run multiverse register-dataset --slug pbmc_rna
-uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output
+uv run multiverse init
+uv run multiverse model register --slug pca
+uv run multiverse model register --slug multivi
+uv run multiverse data register --slug pbmc_rna
+uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run --scheduler slurm --partition batch --account <project>
+uv run multiverse hpc collect --workdir /scratch/mvr-run
 ```
+
+On a Docker workstation use `uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output`.
 
 ## Step 1: Prepare Data in Jupyter
 
@@ -98,18 +128,18 @@ See [Data Preparation](DATA_PREPARATION.md) for additional recipes (RNA+ATAC, RN
 
 In the GUI:
 
-1. Open the **Registry** tab.
-2. Expand **Register New Dataset**.
-3. Enter `store/datasets/pbmc_rna/dataset.yaml` in **Path to dataset.yaml**, or switch on **Build manifest from fields** and fill the form.
-4. Click **Register Dataset**, then **Refresh Registry**.
-5. Confirm your dataset appears with status `READY`.
+1. Open the **Catalog** view.
+2. Expand **Register a dataset or model**.
+3. Choose **dataset** and enter `store/datasets/pbmc_rna/dataset.yaml`, or choose **dataset from fields** and fill the form.
+4. Click **Register** (or **Register dataset**).
+5. Confirm your dataset appears in the Datasets table.
 
 The CLI equivalent, useful for scripted workflows:
 
 ```bash
 make register slug=pbmc_rna
 # or
-uv run multiverse register-dataset --slug pbmc_rna
+uv run multiverse data register --slug pbmc_rna
 ```
 
 ## Step 4: Configure the Benchmark
@@ -143,7 +173,7 @@ uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_
 ## Step 6: Evaluate and Inspect Results
 
 1. In the **Run** tab, find **Evaluate Experiment** after at least one job reaches `ARTIFACT_SUCCESS`.
-2. Click **Evaluate experiment**. The host prepares `.multiverse/launches/<launch_id>/eval_config.json` and runs the `multiverse-evaluate` container; the heavy evaluation stack is not imported by the GUI.
+2. Click **Evaluate experiment**. The host prepares `.multiverse/launches/<launch_id>/eval_config.json`. It uses the `multiverse-evaluate` Docker image when Docker is available, otherwise it runs the same evaluator in the host environment installed by `make setup`.
 3. Review the launch-level comparison table. It is derived from `.multiverse/launches/<launch_id>/evaluation_report.json` and includes one row per cohort member, with statuses such as `done`, `pending`, `not_ready`, `no_embeddings`, `obs_mismatch`, or `evaluation_failed`.
 4. Open the **Results** tab to filter by experiment, dataset, model, or status.
 5. Select a run to view metrics, the model log, `job_spec.json`, and the artifact tree.
@@ -216,11 +246,11 @@ sc.pl.umap(adata, color=["batch", "cell_type"])
 
 | Symptom | Likely cause | What to do |
 |---|---|---|
-| Dataset does not appear in Configure | Registry has not refreshed. | Registry → **Refresh Registry**. |
+| Dataset does not appear in Plan & Run | It is not omics-compatible with any model, or was registered into another state root. | Check the Catalog view and the sidebar's **State root**. |
 | Job is `FAILED` | Docker launch, container execution, or output validation failed. | Open `orchestrator.log` for the failure reason, then `container.log` for the container traceback. For failed runs these stay under `store/workspaces/<attempt-id>/`. |
 | `executor crashed: unverified_local` | Running with `--strict` but image has no registry digest. | Remove `--strict`. The default run allows locally-built images. |
 | Metric is missing | `batch_key` or `cell_type_key` does not support that metric. | Confirm columns exist in your `obs`; re-register if you fix them. |
-| `database is locked` | Concurrent registry writes or an interrupted process. | Retry. If Results looks stale, run `uv run multiverse rebuild-index --state-root store/artifacts/run_output --store-root store/artifacts/run_output/store`. |
+| `database is locked` | Concurrent registry writes or an interrupted process. | Retry. If Results looks stale, run `uv run multiverse maintain rebuild-index --state-root store/artifacts/run_output --store-root store/artifacts/run_output/store`. |
 
 ## Writing Your Methods Section
 

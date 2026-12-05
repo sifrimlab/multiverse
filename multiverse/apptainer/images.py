@@ -1,110 +1,99 @@
-"""Image-reference classification and SIF digest helpers.
+"""SIF materialization from a pinned OCI digest (ADR 0002 / PLAN v2 §5.1).
 
-Apptainer accepts several reference shapes:
+The SIF cache is keyed by the **source OCI digest**
+(``<state_root>/apptainer/sif/<hex>.sif``): the key is deterministic even
+though SIF bytes are not. The SIF's own sha256 is recorded as a runtime
+witness only, never as a reproducibility key (D5).
 
-* A local SIF file (``/scratch/foo.sif``) — used directly.
-* An OCI reference (``docker://registry/image:tag``) — converted to a
-  SIF at ``apptainer pull`` time.
-* A bare Docker tag (``myimage:tag``) — treated as
-  ``docker-daemon://myimage:tag``; works only when a local Docker
-  daemon is reachable. Rare on HPC and we surface a clear error if it
-  fails.
-
-The dual-digest manifest invariant (STRATEGY M2) requires the SIF
-digest *and* the source OCI digest. ``apptainer pull`` does not by
-itself record the source digest in a parseable way, so the engine
-records both when it does the pull, and verifies them at promotion
-time.
+A bare local ``.sif`` path is accepted but carries no source digest, so the
+executor records it as a non-strict-acceptable identity (degraded).
 """
 
 from __future__ import annotations
 
-import enum
 import hashlib
+import os
+import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
+_PINNED_RE = re.compile(r"^(?:docker://)?(?P<name>[^@\s]+)@(?P<digest>sha256:[0-9a-f]{64})$")
 
-class ApptainerImageKind(str, enum.Enum):
-    SIF_FILE = "sif_file"
-    OCI_REGISTRY = "oci_registry"
-    DOCKER_DAEMON = "docker_daemon"
+Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
 @dataclass(frozen=True)
-class ApptainerImageRef:
-    """Parsed image reference.
-
-    ``raw`` is what the caller passed; ``kind`` and ``locator`` are the
-    interpretation the engine will act on.
-    """
-
-    raw: str
-    kind: ApptainerImageKind
-    locator: str
-
-    @property
-    def is_local_file(self) -> bool:
-        return self.kind is ApptainerImageKind.SIF_FILE
+class SifRef:
+    path: Path
+    sif_sha256: str
+    source_digest: Optional[str]  # None => degraded (no derivation evidence)
 
 
-def classify_image_ref(image: str) -> ApptainerImageRef:
-    """Best-effort classification of an image reference string."""
-    s = image.strip()
-    if not s:
-        raise ValueError("image reference must be a non-empty string")
-    lowered = s.lower()
-    if lowered.startswith(
-        ("docker://", "oras://", "library://", "shub://", "http://", "https://")
-    ):
-        return ApptainerImageRef(raw=s, kind=ApptainerImageKind.OCI_REGISTRY, locator=s)
-    if lowered.startswith("docker-daemon://"):
-        return ApptainerImageRef(
-            raw=s, kind=ApptainerImageKind.DOCKER_DAEMON, locator=s
-        )
-    # Local file paths win when the file exists.
-    candidate = Path(s).expanduser()
-    if candidate.suffix.lower() == ".sif" or candidate.exists():
-        return ApptainerImageRef(
-            raw=s,
-            kind=ApptainerImageKind.SIF_FILE,
-            locator=str(candidate.resolve()) if candidate.exists() else str(candidate),
-        )
-    # Bare tags (``myimage:tag``) get the docker-daemon prefix. This is
-    # the path most likely to fail on HPC, which is correct — bare tags
-    # are not reproducible.
-    return ApptainerImageRef(
-        raw=s,
-        kind=ApptainerImageKind.DOCKER_DAEMON,
-        locator=f"docker-daemon://{s}",
-    )
+class ImageResolutionError(RuntimeError):
+    pass
 
 
 def compute_sif_digest(sif_path: Path) -> str:
-    """Return the sha256 hex digest of a SIF file as ``sha256:<hex>``.
-
-    Apptainer SIFs are content-addressable: byte-identical SIF files
-    produce identical digests, which is what makes them safe to record
-    in the manifest.
-    """
+    """``sha256:<hex>`` of a SIF file (runtime witness)."""
     h = hashlib.sha256()
-    with sif_path.open("rb") as f:
+    with Path(sif_path).open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return f"sha256:{h.hexdigest()}"
 
 
-def sif_cache_path_for(
-    cache_root: Path, oci_digest: Optional[str], image_locator: str
-) -> Path:
-    """Where a pulled SIF should land in the per-state SIF cache.
+def parse_pinned(ref: str) -> Optional[tuple[str, str]]:
+    """``(name, sha256:digest)`` for ``[docker://]name@sha256:<hex>``, else None."""
+    m = _PINNED_RE.match(ref.strip())
+    return (m.group("name"), m.group("digest")) if m else None
 
-    Prefer naming by source OCI digest (stable, content-addressed); fall
-    back to a hash of the locator string when the digest is unknown.
+
+def apptainer_env(state_root: Path) -> dict:
+    """Controlled cache/tmp dirs — never ``$HOME`` (home quota is the #1 HPC failure)."""
+    base = Path(state_root) / "apptainer"
+    env = dict(os.environ)
+    for var, sub in (("APPTAINER_CACHEDIR", "cache"), ("APPTAINER_TMPDIR", "tmp")):
+        (base / sub).mkdir(parents=True, exist_ok=True)
+        env[var] = str(base / sub)
+    return env
+
+
+def materialize_sif(
+    image: str,
+    *,
+    state_root: Path,
+    binary: str = "apptainer",
+    run: Runner = subprocess.run,
+) -> SifRef:
+    """Return a SIF for ``image``, pulling by digest into the cache if needed.
+
+    ``image`` is either a pinned OCI reference (``name@sha256:...``,
+    optionally ``docker://``-prefixed) or a path to an existing ``.sif``.
+    Anything else (a bare tag) is refused: it is not reproducible.
     """
-    if oci_digest and oci_digest.startswith("sha256:"):
-        key = oci_digest.split(":", 1)[1]
-    else:
-        key = hashlib.sha256(image_locator.encode("utf-8")).hexdigest()
-    return cache_root / f"{key}.sif"
+    pinned = parse_pinned(image)
+    if pinned is None:
+        local = Path(image).expanduser()
+        if local.suffix == ".sif" and local.is_file():
+            return SifRef(local.resolve(), compute_sif_digest(local), None)
+        raise ImageResolutionError(
+            f"apptainer image {image!r} is neither name@sha256:<digest> nor an "
+            "existing .sif file; tags are not reproducible (ADR 0002)"
+        )
+    name, digest = pinned
+    cache = Path(state_root) / "apptainer" / "sif"
+    dest = cache / f"{digest.split(':', 1)[1]}.sif"
+    if not dest.is_file():
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(f".sif.tmp.{os.getpid()}")
+        cmd: Sequence[str] = [binary, "pull", "--force", str(tmp), f"docker://{name}@{digest}"]
+        proc = run(list(cmd), capture_output=True, text=True, env=apptainer_env(state_root))
+        if proc.returncode != 0 or not tmp.is_file():
+            tmp.unlink(missing_ok=True)
+            raise ImageResolutionError(
+                f"apptainer pull failed ({proc.returncode}): {(proc.stderr or '').strip()[-500:]}"
+            )
+        os.replace(tmp, dest)
+    return SifRef(dest, compute_sif_digest(dest), digest)

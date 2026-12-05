@@ -1,0 +1,38 @@
+# The evaluation container as an Apptainer SIF: the Apptainer-mode twin of
+# evaluation.Dockerfile (same Python stack, R + kBET). R comes from
+# conda-forge instead of apt: an unprivileged Apptainer build cannot apt-get.
+# Built from the checkout root (`multiverse eval --backend apptainer` does it
+# on first use):
+#   apptainer build multiverse-evaluate.sif docker-env/evaluation.def
+Bootstrap: docker
+From: mambaorg/micromamba:2.3.0
+
+%files
+    docker-env/environment-evaluation.yml /opt/environment-evaluation.yml
+    pyproject.toml /opt/multiverse/pyproject.toml
+    README.md /opt/multiverse/README.md
+    multiverse /opt/multiverse
+
+%post
+    # Docker ENV is not applied during %post.
+    export MAMBA_ROOT_PREFIX=/opt/conda
+    export PATH=/opt/conda/bin:$PATH
+    micromamba create -y -f /opt/environment-evaluation.yml
+    micromamba install -y -n base -c conda-forge \
+        r-base r-remotes r-fnn r-ggplot2 r-rcolorbrewer r-cluster
+    /opt/conda/bin/R -e "remotes::install_github('theislab/kBET', upgrade = 'never')"
+    /opt/conda/envs/multiverse_evaluation/bin/pip install --no-cache-dir "/opt/multiverse[eval]"
+    micromamba clean -afy
+
+%environment
+    export PATH=/opt/conda/envs/multiverse_evaluation/bin:/opt/conda/bin:$PATH
+    export LD_LIBRARY_PATH=/opt/conda/envs/multiverse_evaluation/lib:$LD_LIBRARY_PATH
+    # A SIF is read-only: numba (umap) and matplotlib cache under /tmp.
+    export NUMBA_CACHE_DIR=/tmp/numba_cache
+    export MPLCONFIGDIR=/tmp/matplotlib
+
+%runscript
+    exec python -m multiverse.evaluate "$@"
+
+%labels
+    org.multiverse.service evaluation

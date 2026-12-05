@@ -6,8 +6,8 @@ This page is for maintainers and contributors. It collects the practical knowled
 
 ```bash
 make install            # uv sync --group dev (no ML libraries)
-make init               # create multiverse_state.db + asset_registry.db
-make register-models    # populate the models table
+make init               # create the state root (store/, catalog/)
+make register-models    # register the built-in models in the catalog
 make services-up        # MLflow + Optuna for integration work
 make build-evaluate     # build the evaluation container (needed to evaluate)
 # Optional, for in-process model wrapper development:
@@ -19,7 +19,7 @@ The `dev` dependency group plus the base install is enough for orchestrator, GUI
 Evaluation runs inside the `multiverse-evaluate` container, not on the host: the heavy scientific stack (muon, scib-metrics, scanpy) lives only in the image. Build it with `make build-evaluate`, then evaluate a launch cohort through the GUI Evaluate button or the CLI, both of which mount the cohort's datasets and artifacts into the container:
 
 ```bash
-multiverse evaluate --cohort <output>/.multiverse/launches/<launch_id>/cohort.json
+multiverse eval --cohort <output>/.multiverse/launches/<launch_id>/cohort.json
 ```
 
 The host never needs the `[eval]` extra installed; the `multiverse-evaluate` script remains the in-container entrypoint. Evaluation writes only under `<output>/.multiverse/launches/<launch_id>/`: `eval_config.json`, `evaluations/<member_id>.json`, `evaluation_report.json`, and `plots/`.
@@ -49,22 +49,20 @@ Notable unit tests:
 
 | Test | Covers |
 |---|---|
-| `test_planner.py` | Run plan generation from a manifest. |
-| `test_manifest_gate.py` | Pre-flight validation. |
+| `test_app_manifest_plan.py` | Manifest parsing, v1 conversion and plan expansion (ids, seeds, replicates). |
+| `test_run_cutover.py` | `multiverse run` on the kernel path: pre-flight, manifest gate, resources, `--simple`. |
 | `test_mvd_docker_executor.py` | mvd-backed Docker execution state flow. |
-| `test_mvd_slurm_executor.py` | Slurm executor state flow and dual-digest manifest. |
+| `test_local_vs_scheduler_equivalence.py` | Frozen jobs: local vs scheduled payload equality, Slurm script and accounting. |
 | `test_docker_supervisor.py` | Container labels, leases, RealDockerEngine adapter, and cancellation. |
 | `test_promotion_saga.py` | Promotion, validation, and quarantine behavior. |
-| `test_accept_degraded.py` | M2 fail-closed guard: `unverified_local` images are rejected by default in both Docker and Slurm executors. |
+| `test_accept_degraded.py` | M2 fail-closed guard: `unverified_local` images are rejected by default by the kernel executor. |
 | `test_user_id_propagation.py` | `user_id` threaded through journal records → artifact manifest. |
 | `test_reservation_timeline_rebuild.py` | `rebuild_index` populates `reservation_events` from journal. |
 | `test_sqlite_writer_isolation.py` | Sole-writer CI gate: no raw SQL mutations outside the designated writer modules. |
 | `test_recovery_no_destruction.py` | `rebuild_index` classifies incomplete promotions as `RECOVERY_PENDING` without deleting data. |
-| `test_tuner.py` | Optuna sampling and objective wiring. |
+| `test_sweep_sampling.py`, `test_hpc_sweeps.py` | Optuna sampling, metric extraction, scheduled sweeps. |
 | `test_models_base.py` | `ModelFactory` lifecycle. |
 | `test_worker_io.py` | `multiverse.worker` SDK I/O helpers. |
-| `test_metrics_config.py` | Metric gating and on-disk format. |
-| `test_validator.py` | Omics / batch / cell-type validation. |
 | `test_ingestion.py` | Dataset and model registration. |
 
 ## Core Boundaries
@@ -78,9 +76,9 @@ These contracts are the ones to respect when refactoring:
 | Container runtime | `/input/data.h5mu`, `/output/job_spec.json`, `/output/`; see [Model Container Contract](MODEL_CONTAINER_CONTRACT.md). |
 | Evaluation | Host code stays heavy-dependency-free. Cohort readiness lives in `evaluation/cohort.py`; post-evaluation outcomes live in `evaluation/result.py`; `evaluate.py` runs grouped scIB per dataset, writes per-member result files, and never mutates promoted artifact directories. |
 | Reporting | Artifact bundles are authoritative; MLflow is a projection. |
-| Image identity | The Docker executor defaults open (`accept_degraded=True`) because locally-built images are the normal research workflow. Pass `--strict` to require a registry digest. The Slurm executor defaults closed (`accept_degraded=False`) because HPC runs are expected to have provenance; pass `--accept-degraded` to override. |
-| Sole-writer invariant | Raw SQL mutations (`INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`) must only appear in `index/`, `index_projection`, `asset_registry`, `registry_db`, or `models_ingest`. The `test_sqlite_writer_isolation.py` CI gate enforces this; do not bypass it. |
-| Asset registry split | Dataset/model catalog rows live in `asset_registry.db` (written by `asset_registry.py`). The run index lives in `multiverse_state.db` (written by `index/`). Do not merge them back. |
+| Image identity | The Docker executor defaults open (`accept_degraded=True`) because locally-built images are the normal research workflow. Pass `--strict` to require a registry digest. Frozen HPC jobs (`multiverse hpc submit`) default closed (`accept_degraded=False`) because HPC runs are expected to have provenance; pass `--accept-degraded` to override. |
+| Sole-writer invariant | Raw SQL mutations (`INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`) must only appear in `index/` or `index_projection`. The `test_sqlite_writer_isolation.py` CI gate enforces this; do not bypass it. |
+| Catalog vs index | Datasets and models live in the catalog event log (`<state root>/catalog/events.jsonl`, written only through `multiverse/catalog/register.py` and the `migrate` importer). The run index lives in `kernel/multiverse_state.db` (written by `index/`). Do not merge them. |
 
 ## Code Layout
 

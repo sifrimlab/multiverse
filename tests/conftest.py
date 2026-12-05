@@ -1,6 +1,6 @@
 """Test fixtures.
 
-Control-plane modules (artifact, journal, simple, promotion, mvd, index,
+Control-plane modules (artifact, journal, promotion, mvd, index,
 doctor, gc, broker, registration, client) must run without ``scanpy`` /
 ``mudata`` / ``anndata`` installed. ML-specific fixtures live behind lazy
 imports so importing this module never pulls those packages in.
@@ -39,6 +39,15 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "integration: tests that require optional external services such as Docker",
     )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_root(tmp_path_factory, monkeypatch):
+    """Every test gets its own state root unless it sets one: registration
+    writes the catalog of the process state root, which must never be the
+    developer's real one. Tests that exercise resolution delenv/setenv it."""
+    if "MULTIVERSE_STATE_DIR" not in os.environ:
+        monkeypatch.setenv("MULTIVERSE_STATE_DIR", str(tmp_path_factory.mktemp("state-root")))
 
 
 # ---------------------------------------------------------------------------
@@ -150,3 +159,25 @@ def outputs_dir():
 
     if os.path.exists(output_dir):
         shutil.rmtree(output_dir)
+
+
+@pytest.fixture
+def gui_host_docker(monkeypatch):
+    """GUI tests: Docker answers and every runtime is healthy, without probing
+    the host (no `docker info`, no `apptainer --version`). GUI v2 then starts in
+    Docker mode, the runtime its older tests were written against."""
+    import streamlit as st
+
+    from multiverse.app import gui_settings
+
+    st.cache_data.clear()
+    from multiverse.app import preflight
+
+    monkeypatch.setattr(gui_settings, "docker_ready", lambda: True)
+    monkeypatch.setattr(gui_settings, "health", lambda rt: [
+        {"name": rt, "ok": True, "detail": f"{rt} ok (test)"}])
+    # Docker mode asks the Docker daemon about each model's image: answer
+    # "not built" without touching the host (tests that care patch it again).
+    monkeypatch.setattr(preflight, "image_present", lambda image: (False, "404 Not Found (test)"))
+    yield
+    st.cache_data.clear()

@@ -1,0 +1,19 @@
+# The Optuna dashboard as an Apptainer SIF: the Apptainer-mode twin of
+# optuna.Dockerfile. Built from the checkout root (the GUI does that):
+#   apptainer build multiverse-optuna-4.8.0.sif docker-env/optuna.def
+Bootstrap: docker
+From: python:3.12-slim
+
+%files
+    docker-env/entrypoint-optuna.sh /entrypoint.sh
+
+%post
+    pip install --no-cache-dir "optuna==4.8.0" "optuna-dashboard==0.21.0"
+    chmod 0755 /entrypoint.sh
+
+%runscript
+    exec /entrypoint.sh "$@"
+
+%labels
+    org.multiverse.service optuna
+    org.multiverse.optuna_version 4.8.0

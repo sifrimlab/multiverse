@@ -54,19 +54,45 @@ You should be able to answer scientific questions such as:
 
 Prerequisites:
 
-- Python 3.12+
+- Python 3.11+
 - `uv`
-- Docker with Compose v2
 
-Set up the platform from a source checkout:
+Choose one execution backend:
+
+- Workstation: Docker with Compose v2.
+- HPC: Apptainer (or Singularity) plus Slurm (`sbatch`, `sacct`, and `scancel`). Docker is not required for this path.
+
+Docker workstation setup:
 
 ```bash
-make bootstrap      # install dev deps, initialize the registry, register built-in models
+make bootstrap-docker # install Docker support, initialize state, register models
 make services-up    # optional: MLflow on :25000 and Optuna Dashboard on :28080
-make setup          # optional: install GUI and ML model wrapper extras
+make setup-docker   # optional: GUI and host-evaluation dependencies
 make build-evaluate # optional: prebuild the evaluation image used by Evaluate
 make gui            # launch Streamlit on :28501
 ```
+
+Docker-free Slurm + Apptainer setup (validated against local runs on a real
+cluster; CI covers the same path with a local scheduler, not real Slurm):
+
+```bash
+make bootstrap-apptainer
+make setup                         # optional GUI + host-native evaluation
+make build-sif slug=pca            # definition-file build; no Docker daemon
+# Or build every built-in definition: make build-sifs
+make run-slurm MANIFEST=run_manifest.yaml OUTPUT_DIR=/scratch/mvr-run ACCEPT_DEGRADED=1 \
+  SLURM_ARGS="--partition batch --account <project>"
+uv run multiverse hpc collect --workdir /scratch/mvr-run
+```
+
+Optional observability services can also run without a Docker daemon. After
+`make setup-services`, start `make mlflow-host` and `make optuna-host` in
+separate terminals.
+
+SIFs built directly from a definition file do not carry an OCI source digest.
+For exploratory runs, opt into that degraded provenance explicitly with
+`ACCEPT_DEGRADED=1`. Publication runs should use a SIF with a recorded OCI
+digest instead.
 
 Then open the GUI at `http://localhost:28501` (or the port in `.env`). For a headless run, generate or edit `run_manifest.yaml` and use:
 
@@ -74,30 +100,27 @@ Then open the GUI at `http://localhost:28501` (or the port in `.env`). For a hea
 uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output
 ```
 
-On HPC clusters with Slurm and Apptainer, use the Slurm path instead of Docker:
+On HPC clusters, jobs are frozen on the submitting host and run one Slurm job
+each (validated against local runs on VSC wICE, see `RELEASING.md`):
 
 ```bash
-uv run multiverse slurm-submit \
-  --model-slug pca \
-  --image-sif /scratch/images/multiverse-pca-1.0.0.sif \
-  --image-digest sha256:<oci-digest> \
-  --params-json '{"n_components": 20}' \
-  --output store/artifacts/run_output
+uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
+  --scheduler slurm --partition batch --account <project>
+uv run multiverse hpc collect --workdir /scratch/mvr-run
 ```
 
-See [Runner & Orchestration](docs/RUNNER.md) for the full Slurm workflow including dual-digest artifact manifests.
+See [Runner & Orchestration](docs/RUNNER.md) for the full Slurm workflow (shared paths, `--clusters`, per-job resources, sweeps).
 
-In the GUI:
+In the GUI (start the daemon first: `uv run multiverse daemon start`):
 
-1. Open the **Registry** tab.
-2. Expand **Register New Dataset**.
-3. Either provide an existing `dataset.yaml`, or switch on **Build manifest from fields**.
-4. Click **Register Dataset**.
-5. Open **Job Builder** and select compatible dataset x model pairs.
-6. Open **Parameters** and set model hyperparameters.
-7. Open **Run** and click **Launch Run**.
-8. In **Run**, use **Evaluate Experiment** after jobs reach `ARTIFACT_SUCCESS`.
-9. Open **Results** to inspect completed runs and artifact paths.
+1. Open **Catalog** and expand **Register a dataset or model** — give a
+   `dataset.yaml` path, or choose **dataset from fields**.
+2. Open **Plan & Run**, expand **Build a manifest from the catalog**, pick
+   dataset × model pairs, set hyperparameters, and click **Generate manifest**.
+3. Check the dry-run plan and the admission preview, then **Submit to daemon**.
+4. Open **Results** to follow the runs, verify bundles and download outputs.
+5. Open **Report** and click **Evaluate the latest launch** once runs reach
+   `ARTIFACT_SUCCESS`.
 
 For a full guided tutorial, see [Getting Started](docs/GETTING_STARTED.md).
 
@@ -223,7 +246,7 @@ The docs follow Diátaxis:
 |---|---|---|
 | Tutorial | [Getting Started](docs/GETTING_STARTED.md) | First complete run from notebook object to results. |
 | How-To | [Data Preparation](docs/DATA_PREPARATION.md) | Practical recipes for making data acceptable to multiverse. |
-| How-To | [Runner & Orchestration](docs/RUNNER.md) | Docker and Slurm execution paths, `--accept-degraded`, asset registry migration. |
+| How-To | [Runner & Orchestration](docs/RUNNER.md) | Docker and Slurm execution paths, `--accept-degraded`, registry migration. |
 | Reference | [Models Glossary](docs/reference/MODELS_GLOSSARY.md) | Built-in model assumptions and hyperparameters. |
 | Reference | [Evaluation Metrics](docs/reference/EVALUATION_METRICS.md) | Bio-conservation and batch-correction metric definitions. |
 | Explanation | [Architecture](docs/ARCHITECTURE.md) | How the platform works internally, including the dual-SQLite split and sole-writer invariant. |

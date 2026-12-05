@@ -16,6 +16,24 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 from ..mvd import Kernel
 from ..mvd.events import KernelEvent
+from .protocol import api_error_for
+
+
+def _as_api_errors(fn):
+    """Raise the same ApiError codes the socket transport produces."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except Exception as exc:
+            mapped = api_error_for(exc)
+            if mapped is None:
+                raise
+            raise mapped from exc
+
+    return wrapper
 
 
 @dataclass
@@ -32,6 +50,7 @@ class InProcessClient:
 
     kernel: Kernel
 
+    @_as_api_errors
     async def submit_run(
         self,
         *,
@@ -51,6 +70,7 @@ class InProcessClient:
             manifest_path=manifest_path, options=options
         )
 
+    @_as_api_errors
     async def cancel_run(self, *, physical_attempt_id: str) -> None:
         """Request cancellation of an in-flight attempt.
 
@@ -59,6 +79,7 @@ class InProcessClient:
         """
         await self.kernel.cancel_run(physical_attempt_id=physical_attempt_id)
 
+    @_as_api_errors
     async def query_run(self, *, physical_attempt_id: str) -> Dict[str, Any]:
         """Fetch the current state snapshot for one attempt.
 
@@ -70,6 +91,7 @@ class InProcessClient:
         """
         return await self.kernel.query_run(physical_attempt_id=physical_attempt_id)
 
+    @_as_api_errors
     async def list_runs(
         self,
         *,
@@ -99,10 +121,19 @@ class InProcessClient:
         """
         return self.kernel.stream_events(physical_attempt_id=physical_attempt_id)
 
+    @_as_api_errors
+    async def tombstone_run(
+        self, *, physical_attempt_id: str, reason: Optional[str] = None
+    ) -> None:
+        """Hide a terminal run from listings (journaled)."""
+        await self.kernel.tombstone_run(physical_attempt_id=physical_attempt_id, reason=reason)
+
+    @_as_api_errors
     async def health(self) -> Dict[str, Any]:
         """Return the kernel's health/status snapshot."""
         return await self.kernel.health()
 
+    @_as_api_errors
     async def report_projection_status(
         self,
         *,

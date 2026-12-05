@@ -47,6 +47,19 @@ class ApiError(Exception):
         self.details = details or {}
 
 
+ERROR_CODES = ((KeyError, "NOT_FOUND"), (ValueError, "INVALID_ARGUMENT"),
+               (RuntimeError, "INTERNAL"))
+"""Kernel exception -> wire code. Shared by the socket server and the
+in-process client so both adapters raise identical ``ApiError``s."""
+
+
+def api_error_for(exc: BaseException) -> Optional["ApiError"]:
+    for kind, code in ERROR_CODES:
+        if isinstance(exc, kind):
+            return ApiError(code, str(exc))
+    return None
+
+
 @dataclass
 class RpcRequest:
     """One client-to-kernel call on the wire.

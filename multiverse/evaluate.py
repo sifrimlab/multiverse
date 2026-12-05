@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from multiverse.evaluation import result as eval_result
 from multiverse.evaluation.cohort import launch_dir
+from multiverse.evaluation.metric_plan import plan_scib_metrics
 from multiverse.evaluation.result import MemberResult
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,32 @@ def _require_worker_deps():
 def _now_iso() -> str:
     """UTC ISO-8601 timestamp."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _contiguous_subset_neighbors() -> None:
+    """Make scib-metrics' trimmed neighbour lists C-contiguous (idempotent).
+
+    ``Benchmarker`` trims one kNN result per metric with
+    ``NeighborsResults.subset_neighbors`` (``distances[:, :n]``: a strided
+    view). Since umap-learn 0.6, ``fuzzy_simplicial_set`` (the leiden metric's
+    connectivity graph) is compiled for C-contiguous ``knn_dists`` and raises a
+    numba TypingError on the view. Real failure: every leiden NMI/ARI on
+    pbmc10k (2026-12-04). Copies cost k x n floats per metric.
+    """
+    import numpy as np
+    from scib_metrics.nearest_neighbors import NeighborsResults  # type: ignore[import-untyped]
+
+    if getattr(NeighborsResults, "_multiverse_contiguous", False):
+        return
+    original = NeighborsResults.subset_neighbors
+
+    def subset_neighbors(self, n):
+        r = original(self, n)
+        return self.__class__(indices=np.ascontiguousarray(r.indices),
+                              distances=np.ascontiguousarray(r.distances))
+
+    NeighborsResults.subset_neighbors = subset_neighbors
+    NeighborsResults._multiverse_contiguous = True
 
 
 def _extract_member_metrics(full_metrics: Dict[str, Any], latent_key: str) -> Dict[str, Any]:
@@ -112,6 +139,9 @@ class Evaluator:
         self.member_latent_key: Dict[str, str] = {}
         # member_id -> (status, reason) for members that failed pre-flight.
         self.member_preflight: Dict[str, "tuple[str, str]"] = {}
+        # Set by evaluate_models when no scIB metric family applied (e.g. the
+        # dataset lacks a usable batch/cell-type label); explains the N/A.
+        self.skipped_reason: Optional[str] = None
         logger.info(f"Evaluator initialized for {self.dataset_name}")
 
     def latent_key_for(self, member_id: str) -> str:
@@ -167,41 +197,65 @@ class Evaluator:
         nothing to score. Per-member attribution is done by the caller via
         :func:`_extract_member_metrics`.
         """
-        import numpy as np  # type: ignore[import-untyped]
         from scib_metrics.benchmark import (  # type: ignore[import-untyped]
             BatchCorrection, Benchmarker, BioConservation)
 
         from multiverse.worker import sanitize_nan_inf
 
+        _contiguous_subset_neighbors()
         latent_keys = list(self.member_latent_key.values())
         if not latent_keys:
             logger.warning("No embeddings loaded for %s; skipping benchmark.", self.dataset_name)
             return {}
 
         logger.info("Evaluating model with scib-metrics.")
-        if (
-            batch_key not in self.dataset.obs.columns
-            or self.dataset.obs[batch_key].nunique() < 2
-        ):
+
+        # Issues #34 / #42: never fabricate random labels just to force scib to
+        # run — that yields plausible-looking but meaningless (and, being
+        # random, non-reproducible) numbers. Run only the metric families whose
+        # keys are genuinely valid and report the rest as N/A.
+        obs = self.dataset.obs
+        has_batch = batch_key in obs.columns
+        has_label = label_key in obs.columns
+        plan = plan_scib_metrics(
+            batch_key=batch_key,
+            label_key=label_key,
+            has_batch_key=has_batch,
+            batch_n_distinct=int(obs[batch_key].nunique()) if has_batch else 0,
+            has_label_key=has_label,
+            label_n_distinct=int(obs[label_key].nunique()) if has_label else 0,
+        )
+        if plan.label_reason:
             logger.warning(
-                f"Batch key '{batch_key}' not found in .obs, assigning dummy batch labels."
+                "Bio-conservation metrics N/A for %s: %s.",
+                self.dataset_name, plan.label_reason,
             )
-            rng = np.random.default_rng()
-            self.dataset.obs[batch_key] = rng.choice(
-                [f"batch_{i}" for i in range(10)], size=self.dataset.n_obs
+        if plan.batch_reason:
+            logger.warning(
+                "Batch-correction metrics N/A for %s: %s.",
+                self.dataset_name, plan.batch_reason,
             )
 
-        if (
-            label_key not in self.dataset.obs.columns
-            or self.dataset.obs[label_key].nunique() < 2
-        ):
+        if not plan.any_runnable:
+            self.skipped_reason = (
+                f"no scIB metric family is applicable ({plan.na_reason}); "
+                "metrics reported N/A"
+            )
             logger.warning(
-                f"Label key '{label_key}' not found in .obs, assigning dummy cell type labels."
+                "Skipping scIB benchmark for %s: %s.",
+                self.dataset_name, self.skipped_reason,
             )
-            rng = np.random.default_rng()
-            self.dataset.obs[label_key] = rng.choice(
-                [f"cell_type_{i}" for i in range(10)], size=self.dataset.n_obs
-            )
+            return {}
+
+        # scib-metrics requires the batch/label columns to exist even when a
+        # family that uses them is disabled. When a key is entirely absent, add
+        # a single CONSTANT placeholder (deterministic — never random) purely to
+        # satisfy that requirement; the dependent family is disabled above, so
+        # no misleading score is produced.
+        if not has_batch:
+            self.dataset.obs[batch_key] = "NA"
+        if not has_label:
+            self.dataset.obs[label_key] = "NA"
 
         bm = Benchmarker(
             self.dataset,
@@ -209,20 +263,24 @@ class Evaluator:
             batch_key=batch_key,
             label_key=label_key,
             embedding_obsm_keys=latent_keys,
+            # A disabled family is None, not a config with every metric off:
+            # scib-metrics' get_results averages each family it was given and
+            # raises KeyError('Batch correction') on an empty one (real
+            # failure: pbmc10k has a single batch).
             bio_conservation_metrics=BioConservation(
                 isolated_labels=True,
                 nmi_ari_cluster_labels_leiden=True,
                 nmi_ari_cluster_labels_kmeans=True,
                 silhouette_label=True,
                 clisi_knn=True,
-            ),
+            ) if plan.run_bio_conservation else None,
             batch_correction_metrics=BatchCorrection(
                 bras=True,
                 ilisi_knn=True,
                 kbet_per_label=True,
                 graph_connectivity=True,
                 pcr_comparison=True,
-            ),
+            ) if plan.run_batch_correction else None,
         )
 
         bm.benchmark()
@@ -413,11 +471,22 @@ def evaluate_cohort(config: Dict[str, Any], *, force: bool = False) -> List[Memb
                     metrics={"evaluation": member_metrics},
                 )
             else:
-                _finalize(
-                    results, mid, started, output_dir, launch_id,
-                    eval_result.EVAL_STATUS_EVALUATION_FAILED,
-                    "scIB produced no metrics for this member",
-                )
+                # Distinguish "no metric family applied" (an expected N/A, e.g.
+                # the dataset lacks a usable batch/cell-type label) from a real
+                # extraction failure, so the table shows N/A with a reason rather
+                # than a misleading failure (issues #34 / #42).
+                skipped_reason = getattr(evaluator, "skipped_reason", None)
+                if skipped_reason:
+                    _finalize(
+                        results, mid, started, output_dir, launch_id,
+                        eval_result.EVAL_STATUS_SKIPPED, skipped_reason,
+                    )
+                else:
+                    _finalize(
+                        results, mid, started, output_dir, launch_id,
+                        eval_result.EVAL_STATUS_EVALUATION_FAILED,
+                        "scIB produced no metrics for this member",
+                    )
 
     return list(results.values())
 

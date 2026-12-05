@@ -8,7 +8,6 @@ import tarfile
 from pathlib import Path
 from typing import Optional
 
-import docker
 from rich.console import Console
 
 from .logging_utils import get_logger
@@ -16,6 +15,18 @@ from .models_ingest import ModelManifest
 
 logger = get_logger(__name__)
 console = Console()
+
+
+def _docker_client_from_env():
+    """Create a Docker client without making Docker a base dependency."""
+    try:
+        import docker
+    except ImportError as exc:
+        raise RuntimeError(
+            "Docker image builds require the Docker Python package; "
+            "run 'make setup-docker' or install the 'docker' extra"
+        ) from exc
+    return docker.from_env()
 
 
 def _build_context_tar(context_path: Path, dockerfile_rel: str) -> io.BytesIO:
@@ -79,7 +90,7 @@ def build_local_model(manifest: ModelManifest) -> Optional[str]:
         raise FileNotFoundError(f"Dockerfile not found: {dockerfile_abs}")
 
     dockerfile_rel = os.path.relpath(dockerfile_abs, context_path)
-    client = docker.from_env()
+    client = _docker_client_from_env()
 
     console.print(
         f"[cyan]Building local image[/cyan] [bold]{manifest.runtime.image}[/bold] "

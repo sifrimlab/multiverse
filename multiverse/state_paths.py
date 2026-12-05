@@ -42,6 +42,27 @@ REPO_ROOT_GUESS = PACKAGE_DIR.parent
 the repo root; on wheel installs it is site-packages. Either way, it is
 *not* a sensible default for state."""
 
+BUILTIN_STORE_DIR = REPO_ROOT_GUESS / "store"
+"""The version-controlled *source store* shipped alongside the package
+(``<repo>/store/{models,datasets}/<slug>/...``).
+
+This is distinct from the runtime *state store* at ``<state_root>/store``:
+built-in model/dataset manifests live here in the repo, not in the state
+store, and registration reads them in place rather than copying them. Slug
+lookups must therefore fall back to this directory when the state store —
+which may be an external ``$MULTIVERSE_STATE_DIR`` outside the checkout —
+does not contain the slug (issue #39)."""
+
+
+def builtin_models_dir() -> Path:
+    """Directory of shipped built-in model manifests (``.../store/models``)."""
+    return BUILTIN_STORE_DIR / "models"
+
+
+def builtin_datasets_dir() -> Path:
+    """Directory of shipped built-in dataset manifests (``.../store/datasets``)."""
+    return BUILTIN_STORE_DIR / "datasets"
+
 CONFIG_FILENAME = "multiverse.config.yaml"
 """Name of the per-user config file. Searched in $XDG_CONFIG_HOME/multiverse
 and $HOME/.config/multiverse."""
@@ -229,9 +250,8 @@ def legacy_db_search_locations() -> list[Path]:
     """Locations where a misconfigured install might have left its SQLite
     DB inside the package tree (the pre-M1 anti-pattern).
 
-    Used by the in-package-dir refusal check in
-    ``registry_db.get_db_connection`` and by ``multiverse
-    migrate-state-dir``. The first hit is what we report to the user.
+    Used by ``multiverse migrate-state-dir``, ``doctor`` and the catalog's
+    "import your legacy registries" note. The first hit is what we report.
     """
     return [
         REPO_ROOT_GUESS / STATE_FILENAME,

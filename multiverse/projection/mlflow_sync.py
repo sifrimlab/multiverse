@@ -64,7 +64,7 @@ def sync_artifact_bundle(
 
     attempt_id = manifest.physical_attempt_id
     tags = _build_tags(manifest)
-    params = _build_params(manifest)
+    params = {**_job_spec_params(bundle, manifest), **_build_params(manifest)}
     metrics = _maybe_load_metrics(bundle, manifest)
 
     try:
@@ -103,6 +103,7 @@ def sync_artifact_bundle(
 def _build_tags(manifest: ArtifactManifest) -> Dict[str, str]:
     return {
         "multiverse.logical_run_id": manifest.logical_run_id,
+        "multiverse.physical_attempt_id": manifest.physical_attempt_id,
         "multiverse.manifest_hash": manifest.manifest_hash,
         "multiverse.mv_contract_version": manifest.mv_contract_version,
         "multiverse.image_kind": manifest.image_identity.kind.value,
@@ -115,6 +116,36 @@ def _build_params(manifest: ArtifactManifest) -> Dict[str, Any]:
         "params_hash": manifest.params_hash,
         "dataset_slug": str(manifest.dataset_fingerprint.get("slug", "")),
     }
+
+
+def _job_spec_params(bundle: Path, manifest: ArtifactManifest) -> Dict[str, Any]:
+    """The run's hyperparameters (what the container received, schema
+    defaults included), model and seed, from the bundle's ``job_spec.json``.
+
+    Without them sweep trials are indistinguishable in MLflow. The file is
+    not a declared artifact, so the parameters are logged only when they
+    hash to the manifest's ``params_hash`` (the executor hashes exactly this
+    dict). Non-fatal: {} when absent, unreadable or not matching.
+    """
+    from ..artifact import compute_params_hash
+
+    path = _resolve_artifact_path(bundle, "job_spec.json")
+    try:
+        spec = json.loads(path.read_text(encoding="utf-8")) if path else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(spec, dict):
+        return {}
+    model = spec.get("model_name")
+    hp = (spec.get("hyperparameters") or {}).get(model)
+    if not isinstance(hp, dict) or compute_params_hash(hp) != manifest.params_hash:
+        return {}
+    out: Dict[str, Any] = {k: v for k, v in hp.items()
+                           if isinstance(v, (str, int, float, bool))}
+    for key in ("model_name", "model_version", "seed", "replicate_index"):
+        if spec.get(key) is not None:
+            out[key] = spec[key]
+    return out
 
 
 def _resolve_artifact_path(bundle: Path, artifact_name: str) -> Optional[Path]:

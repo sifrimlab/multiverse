@@ -1,0 +1,10 @@
+name: tiny
+slug: tiny
+omics:
+- rna
+- adt
+raw_files:
+  rna: tests/fixtures/store/datasets/tiny/tiny.h5mu
+metadata_keys:
+  cell_type_key: cell_type
+  batch_key: batch

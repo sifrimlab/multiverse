@@ -1,9 +1,10 @@
-import mudata as md
 import pytest
-import scanpy as sc
+
+md = pytest.importorskip("mudata")
+sc = pytest.importorskip("scanpy", reason="requires the ml-legacy extra")
 import yaml
 
-from multiverse import registry_db
+from multiverse.catalog import CatalogLog
 from multiverse.ingestion import (load_dataset, register_from_manifest,
                                   validate_dataset_structure)
 
@@ -41,7 +42,7 @@ def test_validate_h5mu_omics(dummy_h5mu):
     assert set(omics) == {"rna", "atac"}
 
 
-def test_register_from_manifest_inserts_row(tmp_path, monkeypatch):
+def test_register_from_manifest_appends_to_the_catalog(tmp_path, monkeypatch):
     base = tmp_path
     store = base / "store"
     datasets = store / "datasets"
@@ -61,20 +62,12 @@ def test_register_from_manifest_inserts_row(tmp_path, monkeypatch):
         yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8"
     )
 
-    monkeypatch.setattr(registry_db, "BASE_DIR", str(base))
-    monkeypatch.setattr(registry_db, "DB_NAME", str(base / "multiverse_state.db"))
-    monkeypatch.setattr(registry_db, "STORE_DIR", str(store))
-    monkeypatch.setattr(registry_db, "DATASETS_DIR", str(datasets))
-    monkeypatch.setattr(registry_db, "RAW_DATASETS_DIR", str(datasets / "raw"))
-    monkeypatch.setattr(registry_db, "MODELS_DIR", str(store / "models"))
-    monkeypatch.setattr(registry_db, "ARTIFACTS_DIR", str(store / "artifacts"))
+    monkeypatch.setenv("MULTIVERSE_STATE_DIR", str(base))
 
     out = register_from_manifest(str(manifest_path), update=None)
     assert out["action"] in {"inserted", "updated"}
 
-    rows = registry_db.get_all_datasets()
-    assert len(rows) == 1
-    row = rows[0]
-    assert row["name"] == "PBMC 10k"
-    assert row["slug"] == "pbmc-10k"
-    assert row["status"] == "READY"
+    [row] = CatalogLog(base).datasets()  # the catalog is the registry (0.3.0)
+    assert row.name == "PBMC 10k"
+    assert row.slug == "pbmc-10k"
+    assert row.status == "READY"

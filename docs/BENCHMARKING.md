@@ -8,26 +8,26 @@ A benchmark is a comparison of dataset x model runs under a recorded recipe. You
 
 ```mermaid
 flowchart LR
-    A[Jupyter object] --> B[Registry tab]
+    A[Jupyter object] --> B[Catalog view]
     B --> C[Registered dataset]
-    C --> D[Configure compatibility matrix]
+    C --> D[Plan & Run: compatible pairs]
     D --> E[Parameters + optional sweeps]
-    E --> F[Run tab: container execution]
-    F --> G[Results tab and MLflow]
+    E --> F[Daemon: container execution]
+    F --> G[Results, Report and MLflow]
     G --> H[Back to Jupyter]
 ```
 
 ## Tutorial: Run a First Benchmark
 
-1. Open the Streamlit GUI.
-2. **Registry** → **Register New Dataset** → either enter the path to your `dataset.yaml` or fill the form. Click **Register Dataset**, then **Refresh Registry**.
-3. **Configure** → review the compatibility matrix; only `Compatible` cells are selectable.
+1. Start the daemon (`uv run multiverse daemon start`) and open the Streamlit GUI.
+2. **Catalog** → **Register a dataset or model** → enter the path to your `dataset.yaml` or choose **dataset from fields**.
+3. **Plan & Run** → **Build a manifest from the catalog**: only omics-compatible pairs are offered.
 4. Select the dataset × model pairs you want to compare.
-5. Adjust hyperparameters in the per-row forms. Toggle Optuna sweep controls if `globals.run_gridsearch: true`.
-6. Enter an experiment name and a random seed; click **Generate Run Manifest**.
-7. **Run** → confirm the manifest path and click **Launch Run**. Watch the status table.
-8. **Run** → when jobs reach `ARTIFACT_SUCCESS`, use **Evaluate Experiment** to compute scIB metrics in the evaluation container.
-9. **Results** → review model metrics, logs, artifacts, and the evaluation comparison view.
+5. Adjust hyperparameters in the per-model forms; tick **Sweep** to tune parameters with Optuna.
+6. Enter an experiment name and a global seed; click **Generate manifest**.
+7. Check the dry-run plan and admission preview; click **Submit to daemon**.
+8. **Results** → follow the runs; verify bundles, download outputs and logs.
+9. **Report** → when jobs reach `ARTIFACT_SUCCESS`, click **Evaluate the latest launch** to compute scIB metrics, then review the comparison tables.
 10. **Analysis** → open the embedded MLflow and Optuna dashboards for cross-run analysis.
 
 ## How-To: Choose a Benchmark Design
@@ -99,7 +99,7 @@ After launching from the **Run** tab, an **Evaluate Experiment** section appears
 3. **Containerized evaluation.** Clicking the button builds (if needed) and runs the `multiverse-evaluate` image. The container reads a trimmed, ready-members-only config, runs one grouped scIB benchmark per dataset, and writes a structured result for every member.
 4. **Comparison table.** When evaluation finishes, the section renders a launch-level comparison table — one row per member with its evaluation status and scIB metrics — plus the scIB plot per dataset.
 
-Re-running evaluation is idempotent: members already recorded as `done` for the same artifact directory are skipped and their results are preserved. To re-score them, tick **Re-evaluate completed members** in the GUI or pass `--force` to `multiverse evaluate` (distinct from the image-rebuild force).
+Re-running evaluation is idempotent: members already recorded as `done` for the same artifact directory are skipped and their results are preserved. To re-score them, tick **Re-evaluate completed members** in the GUI or pass `--force` to `multiverse eval` (distinct from the image-rebuild force).
 
 > **Rebuild the evaluation image after editing `multiverse/evaluate.py` (or `multiverse.worker`).** The package is `pip install`'d into `multiverse-evaluate` at build time, so source changes only take effect after `make build-evaluate` (or ticking **Force rebuild evaluation image** in the GUI). A stale image surfaces as missing CLI flags (e.g. `unrecognized arguments: --force`) or old output paths.
 

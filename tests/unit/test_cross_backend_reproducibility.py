@@ -69,6 +69,7 @@ def _build_and_run(
     store: StoreLayout,
     engine,
     dataset_file: Path,
+    model_image: str = "multiverse-pca:1.0.0",
 ) -> dict:
     boot = BootContext.new(mvd_version="0.1.0-test")
     writer = JournalWriter(
@@ -99,7 +100,7 @@ def _build_and_run(
 
     opts = build_executor_options(
         model_slug="pca",
-        model_image="multiverse-pca:1.0.0",
+        model_image=model_image,
         # Same OCI digest passed for both backends — the dual-digest
         # invariant says this is the source of truth.
         image_digest="sha256:" + "a" * 64,
@@ -155,6 +156,8 @@ def test_docker_and_apptainer_runs_produce_comparable_manifests(tmp_path: Path):
         store=apptainer_store,
         engine=InMemoryApptainerEngine(),
         dataset_file=dataset_file,
+        # ADR 0002: Apptainer runs the SIF pulled from the same pinned digest.
+        model_image="multiverse-pca@sha256:" + "a" * 64,
     )
 
     dm = docker_result["manifest"]
@@ -193,3 +196,21 @@ def test_dual_digest_invariant_violation_fails_the_run(tmp_path: Path):
     # at compose time, transitioning the run to FAILED.
     with pytest.raises(ValueError, match="built_from"):
         verify_runtime_identity_matches_source(src, rt)
+
+
+def test_forged_sif_source_fails_at_manifest_compose(tmp_path: Path) -> None:
+    """PLAN v2 §6.2 crown jewel, negative: a SIF pulled from a digest other
+    than the one the manifest claims must FAIL, never promote."""
+    dataset_file = tmp_path / "data.h5mu"
+    with h5py.File(dataset_file, "w") as f:
+        f.create_dataset("x", data=np.zeros((4, 8)))
+    engine = InMemoryApptainerEngine(forced_source_digest="sha256:" + "f" * 64)
+    with pytest.raises(AssertionError, match="'FAILED' == 'ARTIFACT_SUCCESS'") as exc:
+        _build_and_run(
+            state_root=tmp_path / "s",
+            store=StoreLayout(root=tmp_path / "store").ensure(),
+            engine=engine,
+            dataset_file=dataset_file,
+            model_image="multiverse-pca@sha256:" + "a" * 64,
+        )
+    assert "dual-digest invariant violation" in str(exc.value)

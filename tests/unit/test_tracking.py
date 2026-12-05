@@ -13,6 +13,17 @@ from multiverse.tracking import (finalize_parent_mlflow_run, find_metrics_json,
                                  start_parent_mlflow_run)
 
 
+@pytest.fixture(autouse=True)
+def _fresh_mlflow_cache(monkeypatch):
+    """``import_mlflow`` caches the module it first sees; each test patches
+    ``sys.modules['mlflow']`` with its own fake, so start every test uncached
+    (otherwise the result depends on whether another test imported
+    ``multiverse.mlflow_sdk`` first)."""
+    import multiverse.mlflow_sdk as sdk
+
+    monkeypatch.setattr(sdk, "_mlflow", None)
+
+
 def test_split_metrics_payload_scalars_only():
     scalars, histories = split_metrics_payload({"loss": 0.42, "silhouette_score": 0.8})
     assert scalars == {"loss": 0.42, "silhouette_score": 0.8}

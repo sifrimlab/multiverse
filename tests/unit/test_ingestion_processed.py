@@ -11,24 +11,13 @@ from __future__ import annotations
 import pytest
 import yaml
 
-from multiverse import registry_db
+from multiverse.catalog import CatalogLog
 from multiverse.ingestion import DatasetManifest, register_from_manifest
 
 
 def _isolate(monkeypatch, base):
-    store = base / "store"
-    datasets = store / "datasets"
-    for attr, path in {
-        "BASE_DIR": base,
-        "DB_NAME": base / "multiverse_state.db",
-        "STORE_DIR": store,
-        "DATASETS_DIR": datasets,
-        "RAW_DATASETS_DIR": datasets / "raw",
-        "MODELS_DIR": store / "models",
-        "ARTIFACTS_DIR": store / "artifacts",
-    }.items():
-        monkeypatch.setattr(registry_db, attr, str(path))
-    return datasets
+    monkeypatch.setenv("MULTIVERSE_STATE_DIR", str(base))
+    return base / "store" / "datasets"
 
 
 def test_manifest_requires_raw_or_processed():
@@ -74,11 +63,11 @@ def test_register_processed_dataset(tmp_path, monkeypatch):
     out = register_from_manifest(str(manifest_path), update=None)
     assert out["action"] in {"inserted", "updated"}
 
-    rows = registry_db.get_all_datasets()
-    assert len(rows) == 1
-    assert rows[0]["status"] == "READY"
+    [rec] = CatalogLog(tmp_path).datasets()  # the catalog is the registry
+    assert (rec.slug, rec.status) == ("proc-ds", "READY")
     # The registered path points at the processed file the user supplied.
-    assert rows[0]["path"].endswith("data/processed.h5mu")
+    assert rec.path.endswith("data/processed.h5mu")
+    assert register_from_manifest(str(manifest_path))["action"] == "noop"
 
 
 def test_register_processed_dataset_missing_file_errors(tmp_path, monkeypatch):

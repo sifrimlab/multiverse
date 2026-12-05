@@ -24,6 +24,7 @@ from .manifest import (ARTIFACT_MANIFEST_FILENAME,
                        ArtifactManifest, ProducedAt, ProducedBy,
                        ResourceObservations, StateTransition, read_manifest,
                        write_manifest)
+from .payload import VOLATILE_ENTRIES, payload_digest
 from .timestamps import (BootContext, new_boot_id, produced_at_now,
                          timestamp_now_struct)
 from .validation import (ExpectedArtifact, ExpectedArtifactRole, IssueSeverity,
@@ -54,6 +55,7 @@ __all__ = [
     "ResourceObservations",
     "RunAttemptManifest",
     "StateTransition",
+    "VOLATILE_ENTRIES",
     "ValidationIssue",
     "ValidationLevel",
     "ValidationReport",
@@ -64,6 +66,7 @@ __all__ = [
     "compute_params_hash",
     "new_boot_id",
     "new_physical_attempt_id",
+    "payload_digest",
     "runtime_identity_fingerprint",
     "produced_at_now",
     "read_manifest",

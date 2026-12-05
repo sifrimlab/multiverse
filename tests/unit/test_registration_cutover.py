@@ -61,21 +61,21 @@ def test_dataset_register_from_manifest_rejects_absolute_outside(
         register_from_manifest(str(manifest))
 
 
-def test_dataset_register_does_not_touch_db_on_escape(
+def test_dataset_register_does_not_touch_catalog_on_escape(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The hardening check must run BEFORE any SQLite call so a malicious
+    """The hardening check must run BEFORE any catalog write so a malicious
     manifest cannot mutate the registry by partial side-effect."""
-    from multiverse import registry_db
+    from multiverse.catalog import CatalogLog
     from multiverse.ingestion import register_from_manifest
 
     touched = {"yes": False}
 
-    def _exploding_init():
+    def _exploding_append(self, kind, data):
         touched["yes"] = True
-        raise AssertionError("init_db must not run before hardening passes")
+        raise AssertionError("the catalog must not be written before hardening passes")
 
-    monkeypatch.setattr(registry_db, "init_db", _exploding_init)
+    monkeypatch.setattr(CatalogLog, "append", _exploding_append)
 
     dataset_dir = tmp_path / "store" / "datasets" / "evil"
     dataset_dir.mkdir(parents=True)
@@ -159,17 +159,17 @@ def test_model_register_rejects_path_escape(tmp_path: Path) -> None:
         register_model_from_manifest(str(manifest))
 
 
-def test_model_register_does_not_touch_db_on_elevated(
+def test_model_register_does_not_touch_catalog_on_elevated(
     tmp_path: Path, monkeypatch
 ) -> None:
-    from multiverse import registry_db
+    from multiverse.catalog import CatalogLog
     from multiverse.models_ingest import register_model_from_manifest
 
     monkeypatch.setattr(
-        registry_db,
-        "init_db",
-        lambda: (_ for _ in ()).throw(
-            AssertionError("init_db must not run before hardening passes")
+        CatalogLog,
+        "append",
+        lambda self, kind, data: (_ for _ in ()).throw(
+            AssertionError("the catalog must not be written before hardening passes")
         ),
     )
     manifest = _write_minimal_model_manifest(
@@ -189,28 +189,13 @@ def test_model_register_with_allow_elevated_passes_hardening(
     tmp_path: Path, monkeypatch
 ) -> None:
     """``allow_elevated=True`` short-circuits the privilege gate (the
-    user has explicitly acknowledged the risk). Hardening should let
-    the registration proceed into the SQLite path."""
-    from multiverse import models_ingest, registry_db
+    user has explicitly acknowledged the risk): the model lands in the catalog."""
+    from multiverse.catalog import CatalogLog
     from multiverse.models_ingest import register_model_from_manifest
-
-    # Skip the actual SQLite work so the test stays hot-path-clean.
-    captured = {"called": False}
-
-    def _fake_db_path() -> str:
-        captured["called"] = True
-        raise _ShortCircuit()
-
-    class _ShortCircuit(Exception):
-        pass
-
-    monkeypatch.setattr(models_ingest, "init_db", _fake_db_path)
-    monkeypatch.setattr(registry_db, "init_db", _fake_db_path)
 
     manifest = _write_minimal_model_manifest(
         tmp_path / "store" / "models" / "demo",
         extra_docker="docker:\n  privileged: true\n",
     )
-    with pytest.raises(_ShortCircuit):
-        register_model_from_manifest(str(manifest), allow_elevated=True)
-    assert captured["called"] is True, "hardening must have allowed the call through"
+    register_model_from_manifest(str(manifest), allow_elevated=True, state_root=tmp_path)
+    assert [m.slug for m in CatalogLog(tmp_path).models()] == ["demo"]

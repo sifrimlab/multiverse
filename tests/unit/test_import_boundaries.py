@@ -177,3 +177,83 @@ def test_no_legacy_mvr_worker_or_mvexp_references() -> None:
         "legacy mvr_worker/mvexp references reintroduced:\n  "
         + "\n  ".join(offenders)
     )
+
+
+# ---------------------------------------------------------------------------
+# Apptainer ⇄ kernel seam (PLAN v2 §2.6) — mirrors the docker grep-gate.
+#
+# Apptainer enters the system as a ``ContainerEngine`` behind the existing
+# supervisor, NOT as a second executor. To keep that seam honest and prevent
+# the drift of the removed kernel Slurm executor, two directions are forbidden:
+#
+#   * ``multiverse/apptainer/**`` MUST NOT import ``multiverse.mvd.*`` — the
+#     engine knows nothing about the kernel that drives it.
+#   * ``multiverse/mvd/**`` (the kernel) MUST NOT import
+#     ``multiverse.apptainer.*`` — the kernel selects an engine only at the
+#     composition root (cli_entrypoints / builder), never by import.
+#
+# Both are absolute (any indentation, lazy imports included): wiring belongs
+# at the composition root, so there is never a legitimate in-package import
+# across this seam.
+# ---------------------------------------------------------------------------
+
+# ``from ..mvd``, ``from multiverse.mvd``, ``import multiverse.mvd`` — at any
+# indentation; the trailing lookahead stops ``mvd_something`` false positives.
+_IMPORTS_MVD = re.compile(
+    r"^\s*(?:from\s+\.\.mvd|from\s+multiverse\.mvd|import\s+multiverse\.mvd)"
+    r"(?=[\s.]|$)",
+    re.MULTILINE,
+)
+
+_IMPORTS_APPTAINER = re.compile(
+    r"^\s*(?:from\s+\.\.apptainer|from\s+multiverse\.apptainer|"
+    r"import\s+multiverse\.apptainer)"
+    r"(?=[\s.]|$)",
+    re.MULTILINE,
+)
+
+
+def _iter_package_py_files(package: str):
+    """Yield every ``.py`` file under ``multiverse/<package>``."""
+    base = REPO_ROOT / "multiverse" / package
+    if not base.exists():
+        return
+    for path in sorted(base.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        yield path
+
+
+def _offending_imports(package: str, pattern: re.Pattern[str]) -> list[str]:
+    offenders: list[str] = []
+    for path in _iter_package_py_files(package):
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for match in pattern.finditer(text):
+            rel = path.relative_to(REPO_ROOT)
+            offenders.append(f"{rel}: {match.group(0).strip()!r}")
+    return offenders
+
+
+def test_apptainer_does_not_import_kernel() -> None:
+    """PLAN v2 §2.6: the Apptainer engine must not import the mvd kernel."""
+    offenders = _offending_imports("apptainer", _IMPORTS_MVD)
+    assert not offenders, (
+        "multiverse/apptainer/** must not import multiverse.mvd.* "
+        "(engine is driven by the kernel, never the reverse):\n  "
+        + "\n  ".join(offenders)
+    )
+
+
+def test_kernel_does_not_import_apptainer() -> None:
+    """PLAN v2 §2.6: the kernel must not import the Apptainer engine.
+
+    The kernel is engine-agnostic; an Apptainer engine is injected only at the
+    composition root. A direct import here would reintroduce backend coupling
+    into the hot path.
+    """
+    offenders = _offending_imports("mvd", _IMPORTS_APPTAINER)
+    assert not offenders, (
+        "multiverse/mvd/** (the kernel) must not import multiverse.apptainer.* "
+        "(wire the engine at the composition root instead):\n  "
+        + "\n  ".join(offenders)
+    )

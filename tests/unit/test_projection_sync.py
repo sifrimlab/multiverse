@@ -250,3 +250,31 @@ def test_sync_many_collects_per_bundle_outcomes(tmp_path: Path) -> None:
     plugin = MLflowSyncPlugin(target=target)
     results = plugin.sync_many([b1, b2])
     assert [r.outcome for r in results] == [SyncOutcome.SYNCED, SyncOutcome.SYNCED]
+
+
+def _with_job_spec(bundle: Path, params: dict) -> Path:
+    (bundle / "job_spec.json").write_text(json.dumps({
+        "model_name": "pca", "model_version": "1.0.0", "seed": 11,
+        "hyperparameters": {"pca": params}}))
+    return bundle
+
+
+def test_sync_logs_the_hyperparameters_the_manifest_vouches_for(tmp_path: Path) -> None:
+    """Real gap (2026-12-04): sweep trials reached MLflow with only
+    params_hash, so n_components=10 and =30 looked the same."""
+    bundle = _with_job_spec(_build_bundle(tmp_path), {"n_components": 4})
+    target = InMemoryMLflowTarget()
+    result = MLflowSyncPlugin(target=target).sync_bundle(bundle)
+    params = target.runs[result.target_run_id].params
+    assert params["n_components"] == 4
+    assert params["model_name"] == "pca" and params["seed"] == 11
+    assert "params_hash" in params and params["dataset_slug"] == "demo"
+
+
+def test_sync_ignores_a_job_spec_that_does_not_match_the_manifest(tmp_path: Path) -> None:
+    bundle = _with_job_spec(_build_bundle(tmp_path), {"n_components": 99})
+    target = InMemoryMLflowTarget()
+    result = MLflowSyncPlugin(target=target).sync_bundle(bundle)
+    assert result.outcome is SyncOutcome.SYNCED
+    params = target.runs[result.target_run_id].params
+    assert "n_components" not in params and "model_name" not in params

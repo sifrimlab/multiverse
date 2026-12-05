@@ -1,437 +1,326 @@
-"""Real Apptainer engine — subprocess-driven (STRATEGY M2).
+"""LocalApptainerEngine — bare local Apptainer as a ContainerEngine (PLAN v2 §2, §5).
 
-Spawns ``apptainer exec`` as a child process and tracks the PID. The
-synthetic ``container_id`` is a random hex string; ``ContainerInfo``
-maps to subprocess state via the JSON sidecar.
+This is the reproducibility reference implementation: every scheduler must
+produce payload-identical bundles to it.
 
-OOM detection caveat (STRATEGY R1 — explicit risk):
+Daemonless ⇄ daemon-shaped adaptation:
 
-Apptainer has no equivalent of Docker's ``OOMKilled`` flag. The heuristic
-used here is conservative — we mark ``oom_killed`` only when:
+* ``launch`` writes the registry entry, then spawns a detached wrapper in a
+  new session (``start_new_session``) that runs ``apptainer`` and writes the
+  exit code temp+rename. The wrapper — not this process — owns the exit code,
+  so an orchestrator crash never loses it (D3).
+* ``container_id`` is ``apptainer-<physical_attempt_id>`` (never a pid).
+* State is derived from registry + exit file + process-group liveness.
+* ``remove`` tombstones; the SIF digest stays readable for promotion.
 
-* exit_code == 137 (SIGKILL) *and*
-* a memory limit was set on launch (mem_limit non-empty), *and*
-* the systemd-run wrapper (when enabled) reports the kill cause.
-
-Without ``systemd-run --user``, mem_limit is honored only via
-``--memory`` on the ``apptainer`` command itself (which Apptainer maps
-to a cgroup when running under a user-namespace cgroup mount). On HPC,
-the canonical answer is to run under Slurm (M4) and read OOM
-classification from sacct.
+Wrapper log and exit files live beside the registry entry, not inside the
+attempt workspace, so they can never leak into a promoted bundle; the
+executor copies the log into the workspace via ``logs()``.
 """
 
 from __future__ import annotations
 
 import os
-import shlex
-import shutil
 import signal
 import subprocess
 import time
-import uuid
-from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from ..docker_supervisor.client import ContainerInfo, ContainerState
-from .images import classify_image_ref, compute_sif_digest, sif_cache_path_for
-from .state import ApptainerContainerRecord, ApptainerSidecar
+from ..docker_supervisor.labels import LABEL_RUN_ID
+from .images import (ImageResolutionError, SifRef, apptainer_env, compute_sif_digest,
+                     materialize_sif)
+from .probe import Enforceability, EnforceabilityError, probe
+from .registry import RunEntry, RunRegistry
+
+# Runs the container, then publishes its exit code atomically. The child is
+# forked before the trap, so it keeps default SIGTERM handling (stop() reaches
+# it) while the wrapper ignores TERM and survives to write the exit code.
+_WRAPPER = (
+    '"$@" >"$MVR_WRAP_LOG" 2>&1 & c=$!; trap "" TERM; wait "$c"; rc=$?; '
+    'printf %s "$rc" >"$MVR_WRAP_EXIT.tmp" && mv "$MVR_WRAP_EXIT.tmp" "$MVR_WRAP_EXIT"'
+)
 
 
-def _iso(epoch: Optional[float]) -> Optional[str]:
-    if epoch is None:
-        return None
-    from datetime import datetime, timezone
+def _bind(spec) -> tuple:
+    """``"/t"`` or Docker-SDK ``{"bind": "/t", "mode": "ro"}`` -> (target, mode|None)."""
+    if isinstance(spec, dict):
+        return spec["bind"], spec.get("mode")
+    return spec, None
 
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+LOST_MARKER = "[multiverse] lost_without_exit_file: the run's wrapper ended without publishing an exit code"
 
 
-def _pid_alive(pid: Optional[int]) -> bool:
-    if pid is None or pid <= 0:
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _group_alive(pgid: Optional[int]) -> bool:
+    if not pgid:
         return False
     try:
-        os.kill(pid, 0)
+        os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        # The PID exists; we just don't own it. Treat as alive.
         return True
     return True
 
 
-@dataclass
-class RealApptainerEngine:
-    """Subprocess-driven Apptainer adapter for :class:`ContainerEngine`.
+class LocalApptainerEngine:
+    """ContainerEngine over a local ``apptainer`` binary."""
 
-    Construction does *not* invoke ``apptainer``; ``available()`` and
-    ``launch()`` do. The engine writes its sidecar under ``state_dir``
-    (default ``$state_root/apptainer-engine``) and pulls SIFs into
-    ``$state_dir/sif-cache``.
-    """
-
-    state_dir: Path
-    apptainer_bin: str = "apptainer"
-    use_systemd_run: bool = False
-    """When True and ``systemd-run --user`` is available, wrap the
-    apptainer invocation so memory limits map to a transient unit
-    whose ``OOMKilled=yes`` property the engine can read on exit.
-    Disabled by default; opt in once the spike from STRATEGY R1
-    confirms it works on the deployment site."""
-    name: str = "apptainer"
-
-    _sidecar: ApptainerSidecar = field(init=False)
-    _logs_dir: Path = field(init=False)
-    _sif_cache: Path = field(init=False)
-    # In-memory Popen cache keyed by container_id — enables accurate exit-code
-    # capture and OOM heuristics for containers launched in the current process.
-    # Entries survive only for the lifetime of this engine instance.
-    _procs: Dict[str, subprocess.Popen] = field(
-        default_factory=dict, init=False, repr=False
-    )
-
-    def __post_init__(self) -> None:
-        self.state_dir = Path(self.state_dir).expanduser().resolve()
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self._logs_dir = self.state_dir / "logs"
-        self._logs_dir.mkdir(parents=True, exist_ok=True)
-        self._sif_cache = self.state_dir / "sif-cache"
-        self._sif_cache.mkdir(parents=True, exist_ok=True)
-        self._sidecar = ApptainerSidecar.load_or_empty(
-            self.state_dir / "apptainer-engine.json"
-        )
-
-    # ------------------------------------------------------------------
-    # capability detection
-    # ------------------------------------------------------------------
-
-    @classmethod
-    def available(cls, bin_name: str = "apptainer") -> bool:
-        """True iff the ``apptainer`` binary is on PATH. Does not invoke it."""
-        return (
-            shutil.which(bin_name) is not None
-            or shutil.which("singularity") is not None
-        )
-
-    # ------------------------------------------------------------------
-    # image acquisition
-    # ------------------------------------------------------------------
-
-    def acquire_image(self, image: str, *, oci_digest: Optional[str] = None) -> Path:
-        """Return a path to a SIF for ``image``.
-
-        ``image`` may be a SIF path or any reference Apptainer can pull
-        (``docker://...``, ``oras://...``, etc.). ``oci_digest``, when
-        provided, is used to name the cache entry so two pulls of the
-        same digest dedupe.
+    def __init__(
+        self,
+        *,
+        state_root: Path,
+        binary: str = "apptainer",
+        require_network_isolation: bool = False,
+        extra_flags: Sequence[str] = (),
+        prober: Callable[..., Enforceability] = probe,
+        frozen_sifs: Optional[Dict[str, SifRef]] = None,
+    ) -> None:
         """
-        ref = classify_image_ref(image)
-        if ref.is_local_file:
-            return Path(ref.locator)
-        target = sif_cache_path_for(self._sif_cache, oci_digest, ref.locator)
-        if target.is_file():
-            return target
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # ``apptainer pull <target> <ref>`` writes the SIF atomically when
-        # the target does not exist; the binary handles its own tmp file.
-        cmd = [self.apptainer_bin, "pull", str(target), ref.locator]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            from ..docker_supervisor.errors import ContainerEngineError
+        Args:
+            require_network_isolation: strict mode — refuse to launch when the
+                probe shows ``--network none`` cannot be enforced (D8).
+            prober: enforceability probe, run once per engine against the
+                first SIF (tests inject a stub).
+            frozen_sifs: in-allocation mode (PLAN v2 §7.2): image path ->
+                SifRef resolved on the submitting host. The SIF is verified
+                against the frozen sha256 (checksum after staging) and nothing
+                is pulled or re-resolved.
+        """
+        self.name = "apptainer-local"
+        self.state_root = Path(state_root)
+        self.binary = binary
+        self.require_network_isolation = require_network_isolation
+        self.extra_flags = list(extra_flags)
+        self._prober = prober
+        self.enforceability: Optional[Enforceability] = None
+        self.frozen_sifs = dict(frozen_sifs or {})
+        self.registry = RunRegistry(self.state_root)
+        self._children: Dict[str, subprocess.Popen] = {}
 
-            raise ContainerEngineError(
-                f"apptainer pull failed for {ref.locator!r}: "
-                f"rc={result.returncode} stderr={result.stderr.strip()!r}"
-            )
-        return target
-
-    # ------------------------------------------------------------------
-    # ContainerEngine surface
-    # ------------------------------------------------------------------
+    # ------------------------------------------------------------- launch
 
     def launch(
         self,
         *,
         image: str,
-        command: Optional[List[str]] = None,
-        labels: Optional[Dict[str, str]] = None,
-        env: Optional[Dict[str, str]] = None,
-        volumes: Optional[Dict[str, str]] = None,
-        mem_limit: Optional[str] = None,
-        name: Optional[str] = None,
+        command: Optional[List[str]],
+        labels: Dict[str, str],
+        env: Optional[Dict[str, str]],
+        volumes: Optional[Dict[str, str]],
+        mem_limit: Optional[str],
+        name: Optional[str],
         entrypoint: Optional[str] = None,
         gpu_requested: bool = False,
     ) -> ContainerInfo:
-        """Acquire the SIF, spawn ``apptainer exec``, and record the sidecar.
+        run_id = labels.get(LABEL_RUN_ID) or name
+        if not run_id:
+            raise ValueError("apptainer launch needs a multiverse.run_id label or a name")
+        container_id = f"apptainer-{run_id}"
+        existing = self.registry.get(container_id)
+        if existing is not None and not existing.removed:
+            return self.inspect(container_id)  # idempotent relaunch: never double-spawn
 
-        Args:
-            image: SIF path or any reference Apptainer can pull.
-            command: Argv passed to the container after the entrypoint.
-            labels: Reconciliation labels; ``multiverse.image_digest``
-                supplies the OCI half of the dual-digest pair and names
-                the SIF cache entry.
-            env: Extra environment overlaid on the engine's environment.
-            volumes: Host->target bind mounts (e.g. ``/input/data.h5mu``
-                read-only, ``/output`` writable).
-            mem_limit: ``--memory`` value; advisory unless a user cgroup
-                namespace is available (feeds the OOM heuristic).
-            name: Optional human label recorded in the sidecar.
-            entrypoint: Optional executable to run instead of the SIF
-                default.
-            gpu_requested: When True, pass ``--nv`` for GPU passthrough.
-
-        Returns:
-            The launched container's info snapshot.
-
-        Raises:
-            ContainerEngineError: If image acquisition, SIF hashing, or
-                the subprocess spawn fails.
-        """
-        from ..docker_supervisor.errors import ContainerEngineError
-
-        labels = dict(labels or {})
-        # Pull (or accept) the SIF.
-        try:
-            sif_path = self.acquire_image(
-                image, oci_digest=labels.get("multiverse.image_digest")
+        frozen = self.frozen_sifs.get(image)
+        if frozen is not None:
+            actual = compute_sif_digest(frozen.path)
+            if actual != frozen.sif_sha256:
+                raise ImageResolutionError(
+                    f"staged SIF {frozen.path} is {actual}, frozen job expects {frozen.sif_sha256}"
+                )
+            sif = frozen
+        else:
+            sif = materialize_sif(image, state_root=self.state_root, binary=self.binary)
+        if self.enforceability is None:
+            self.enforceability = self._prober(
+                sif.path, binary=self.binary, env=apptainer_env(self.state_root)
             )
-        except ContainerEngineError:
-            raise
-        except Exception as exc:  # pragma: no cover - defensive
-            raise ContainerEngineError(
-                f"apptainer acquire_image failed for {image!r}: {exc}"
-            ) from exc
-
-        try:
-            sif_digest = compute_sif_digest(sif_path)
-        except OSError as exc:
-            raise ContainerEngineError(
-                f"could not hash SIF at {str(sif_path)!r}: {exc}"
-            ) from exc
-
-        cmd = self._build_apptainer_command(
-            sif_path=sif_path,
-            command=command,
-            volumes=volumes,
-            mem_limit=mem_limit,
-            entrypoint=entrypoint,
-            gpu_requested=gpu_requested,
-        )
-        container_id = uuid.uuid4().hex
-        log_path = self._logs_dir / f"{container_id}.log"
-        try:
-            log_file = log_path.open("ab")
-            proc = subprocess.Popen(  # noqa: S603 - command list is built above
-                cmd,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                env={**os.environ, **(env or {})},
-                start_new_session=True,
+        caps = self.enforceability
+        if self.require_network_isolation and not caps.network_isolation:
+            raise EnforceabilityError(
+                "strict mode requires network isolation, but this Apptainer "
+                "installation cannot enforce --network none; rerun with "
+                "--accept-degraded to run with network access stamped"
             )
-        except OSError as exc:
-            raise ContainerEngineError(
-                f"apptainer launch failed for {image!r}: {exc}"
-            ) from exc
-
-        record = ApptainerContainerRecord(
+        if gpu_requested and not caps.gpu:
+            raise EnforceabilityError("GPU requested but --nv is not usable on this host")
+        apply_mem = bool(mem_limit) and caps.mem_limit
+        base = self.registry.path(container_id).with_suffix("")
+        workspace = next((h for h, t in (volumes or {}).items() if _bind(t)[0] == "/output"), "")
+        entry = RunEntry(
             container_id=container_id,
-            pid=proc.pid,
-            image=image,
-            labels=labels,
-            command=list(cmd),
-            name=name,
-            started_at=time.time(),
-            log_file=str(log_path),
-            sif_digest=sif_digest,
-            source_oci_digest=labels.get("multiverse.image_digest"),
-            mem_limit=mem_limit,
+            labels=dict(labels),
+            workspace=str(workspace),
+            exit_file=f"{base}.exit",
+            log_file=f"{base}.log",
+            sif_path=str(sif.path),
+            sif_sha256=sif.sif_sha256,
+            source_digest=sif.source_digest,
+            # D8: record what is actually enforced; never claim a limit we did not apply.
+            enforced={
+                "network_isolation": caps.network_isolation,
+                "mem_limit": apply_mem,
+            },
         )
-        self._procs[container_id] = proc
-        self._sidecar.put(record)
-        return self._info(record)
+        self.registry.write(entry)  # before spawn: a crash here reads as "launched, unknown"
 
-    def list_by_labels(self, *, labels: Dict[str, str]) -> List[ContainerInfo]:
-        """Return live snapshots of containers whose labels match ``labels``.
-
-        Args:
-            labels: Subset of labels every returned container must carry.
-
-        Returns:
-            Info snapshots for matching, non-removed containers.
-        """
-        # Reap exited PIDs first so the snapshot reflects current liveness,
-        # not the state at last launch.
-        for rec in list(self._sidecar.containers.values()):
-            self._reap_if_exited(rec)
-        return [self._info(rec) for rec in self._sidecar.matching_labels(labels)]
-
-    def inspect(self, container_id: str) -> ContainerInfo:
-        """Return the current info snapshot for one container.
-
-        Args:
-            container_id: Synthetic id assigned at launch.
-
-        Returns:
-            The container's info, with liveness refreshed.
-
-        Raises:
-            NoSuchContainerError: If the id is unknown or removed.
-        """
-        rec = self._sidecar.get(container_id)
-        if rec is None or rec.removed:
-            from ..docker_supervisor.errors import NoSuchContainerError
-
-            raise NoSuchContainerError(f"no such container: {container_id}")
-        self._reap_if_exited(rec)
-        return self._info(rec)
-
-    def logs(self, container_id: str) -> bytes:
-        """Return the captured stdout/stderr for ``container_id``.
-
-        The engine redirects each container's output to a per-container log
-        file at launch, so the bytes are read straight off disk.
-        """
-        rec = self._sidecar.get(container_id)
-        if rec is None or rec.removed:
-            from ..docker_supervisor.errors import NoSuchContainerError
-
-            raise NoSuchContainerError(f"no such container: {container_id}")
-        log_file = getattr(rec, "log_file", None)
-        if not log_file:
-            return b""
-        try:
-            return Path(log_file).read_bytes()
-        except OSError:
-            return b""
-
-    def stop(self, container_id: str, *, timeout: int) -> None:
-        rec = self._require(container_id)
-        if rec.pid is None or not _pid_alive(rec.pid):
-            return
-        try:
-            os.killpg(os.getpgid(rec.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            return
-        deadline = time.time() + max(timeout, 1)
-        while time.time() < deadline:
-            if not _pid_alive(rec.pid):
-                self._reap_if_exited(rec)
-                return
-            time.sleep(0.1)
-        # Escalate.
-        self.kill(container_id)
-
-    def kill(self, container_id: str) -> None:
-        rec = self._require(container_id)
-        if rec.pid is None or not _pid_alive(rec.pid):
-            return
-        try:
-            os.killpg(os.getpgid(rec.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            return
-        # Give the kernel a moment to flip the state.
-        time.sleep(0.05)
-        self._reap_if_exited(rec)
-
-    def remove(self, container_id: str, *, force: bool = False) -> None:
-        rec = self._sidecar.get(container_id)
-        if rec is None:
-            return
-        if force and rec.pid and _pid_alive(rec.pid):
-            self.kill(container_id)
-        rec.removed = True
-        self._sidecar.save()
-
-    # ------------------------------------------------------------------
-    # helpers
-    # ------------------------------------------------------------------
-
-    def sif_digest_for(self, container_id: str) -> Optional[str]:
-        rec = self._sidecar.get(container_id)
-        return rec.sif_digest if rec else None
-
-    def _require(self, container_id: str) -> ApptainerContainerRecord:
-        from ..docker_supervisor.errors import NoSuchContainerError
-
-        rec = self._sidecar.get(container_id)
-        if rec is None or rec.removed:
-            raise NoSuchContainerError(f"no such container: {container_id}")
-        return rec
-
-    def _reap_if_exited(self, rec: ApptainerContainerRecord) -> None:
-        if rec.exit_code is not None:
-            return
-        if rec.pid is None:
-            return
-        if _pid_alive(rec.pid):
-            return
-        rec.finished_at = time.time()
-        # For in-process launches we have the Popen object; poll() returns
-        # the actual exit code without blocking.  For containers from a prior
-        # boot (not in _procs) we fall back to -1 (unknown).
-        proc = self._procs.get(rec.container_id)
-        if proc is not None:
-            rc = proc.poll()
-            rec.exit_code = rc if rc is not None else -1
-        else:
-            rec.exit_code = -1
-        # OOM heuristic: SIGKILL (137) + a memory limit was set at launch.
-        if rec.exit_code == 137 and rec.mem_limit:
-            rec.oom_killed = True
-        self._sidecar.save()
-
-    def _info(self, rec: ApptainerContainerRecord) -> ContainerInfo:
-        if rec.exit_code is not None:
-            state = ContainerState.EXITED
-        elif rec.pid and _pid_alive(rec.pid):
-            state = ContainerState.RUNNING
-        else:
-            state = ContainerState.UNKNOWN
+        argv = self.build_argv(
+            sif_path=sif.path, command=command, entrypoint=entrypoint,
+            env=env or {}, volumes=volumes or {}, gpu=gpu_requested,
+            network_none=caps.network_isolation, mem_limit=mem_limit if apply_mem else None,
+        )
+        wrap_env = apptainer_env(self.state_root)
+        wrap_env.update(MVR_WRAP_LOG=entry.log_file, MVR_WRAP_EXIT=entry.exit_file)
+        proc = subprocess.Popen(
+            ["sh", "-c", _WRAPPER, "mvr-apptainer-wrapper", *argv],
+            env=wrap_env, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        self._children[container_id] = proc
+        entry.pid, entry.started_at = proc.pid, _now()
+        self.registry.write(entry)
         return ContainerInfo(
-            container_id=rec.container_id,
-            state=state,
-            labels=dict(rec.labels),
-            exit_code=rec.exit_code,
-            oom_killed=rec.oom_killed,
-            started_at=_iso(rec.started_at),
-            finished_at=_iso(rec.finished_at),
-            image=rec.image,
+            container_id=container_id, state=ContainerState.RUNNING,
+            labels=dict(labels), started_at=entry.started_at, image=image,
         )
 
-    def _build_apptainer_command(
-        self,
-        *,
-        sif_path: Path,
-        command: Optional[List[str]],
-        volumes: Optional[Dict[str, str]],
-        mem_limit: Optional[str],
-        entrypoint: Optional[str],
-        gpu_requested: bool = False,
+    def build_argv(
+        self, *, sif_path: Path, command: Optional[List[str]], entrypoint: Optional[str],
+        env: Dict[str, str], volumes: Dict[str, str], gpu: bool,
+        network_none: bool = False, mem_limit: Optional[str] = None,
     ) -> List[str]:
-        bin_name = (
-            self.apptainer_bin if shutil.which(self.apptainer_bin) else "singularity"
-        )
-        argv: List[str] = [bin_name, "exec"]
-        # GPU is opt-in (issue #30): only pass --nv when the run requests it.
-        if gpu_requested:
+        """The ``apptainer`` invocation. Flags encode required properties (§5.2):
+        no host $HOME/tmp/env leakage, only declared binds, executor-owned env."""
+        argv = [self.binary, "exec" if entrypoint else "run",
+                "--containall", "--cleanenv", "--writable-tmpfs", "--pwd", "/output"]
+        for host, spec in volumes.items():
+            target, mode = _bind(spec)
+            if mode is None:
+                mode = "ro" if Path(host).is_file() else "rw"
+            argv += ["--bind", f"{host}:{target}:{mode}"]
+        for k, v in sorted(env.items()):
+            argv += ["--env", f"{k}={v}"]
+        if gpu:
             argv.append("--nv")
-        for host, target in (volumes or {}).items():
-            target_path = target if isinstance(target, str) else target.get("bind", "")
-            argv.extend(["--bind", f"{host}:{target_path}"])
+        if network_none:
+            argv += ["--net", "--network", "none"]
         if mem_limit:
-            # Apptainer maps this to a cgroup when running under a user
-            # cgroup namespace (kernel ≥ 4.6 + cgroup v2). On older
-            # systems it is silently ignored — the engine documents that
-            # mem_limit becomes advisory in that case.
-            argv.extend(["--memory", mem_limit])
+            argv += ["--memory", str(mem_limit)]
+        argv += self.extra_flags
         argv.append(str(sif_path))
         if entrypoint:
             argv.append(entrypoint)
-        if command:
-            argv.extend(command)
+        argv += list(command or [])
         return argv
 
-    def command_for_debug(self, **kwargs: Any) -> str:
-        """Render the exact ``apptainer`` command that ``launch`` would
-        produce, for doctor diagnostics."""
-        cmd = self._build_apptainer_command(**kwargs)
-        return " ".join(shlex.quote(p) for p in cmd)
+    # ------------------------------------------------------------- observe
+
+    def inspect(self, container_id: str) -> ContainerInfo:
+        entry = self.registry.get(container_id)
+        if entry is None:
+            return ContainerInfo(container_id=container_id, state=ContainerState.UNKNOWN, labels={})
+        child = self._children.get(container_id)
+        if child is not None:
+            child.poll()  # reap so a finished wrapper is not a live zombie
+        code = self._exit_code(entry)
+        info = ContainerInfo(
+            container_id=container_id, state=ContainerState.RUNNING,
+            labels=dict(entry.labels), started_at=entry.started_at,
+            image=entry.sif_path,
+        )
+        if code is not None:
+            info.state, info.exit_code = ContainerState.EXITED, code
+        elif not _group_alive(entry.pid):
+            # Wrapper died without publishing an exit code (e.g. SIGKILL of the group).
+            # Covers "registry written, spawn never happened" too.
+            info.state, info.exit_code = ContainerState.EXITED, 1
+        return info
+
+    @staticmethod
+    def _exit_code(entry: RunEntry) -> Optional[int]:
+        try:
+            return int(Path(entry.exit_file).read_text().strip())
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def list_by_labels(self, *, labels: Dict[str, str]) -> List[ContainerInfo]:
+        return [self.inspect(e.container_id) for e in self.registry.find(labels)]
+
+    def logs(self, container_id: str) -> bytes:
+        entry = self.registry.get(container_id)
+        if entry is None:
+            return b""
+        try:
+            data = Path(entry.log_file).read_bytes()
+        except FileNotFoundError:
+            data = b""
+        if self._exit_code(entry) is None and not _group_alive(entry.pid):
+            # ContainerInfo cannot carry a reason; the log can. Failure triage
+            # reads this marker to class the run as infrastructure.
+            data += b"\n" + LOST_MARKER.encode() + b"\n"
+        return data
+
+    def sif_digest_for(self, container_id: str) -> Optional[str]:
+        entry = self.registry.get(container_id)
+        return entry.sif_sha256 if entry else None
+
+    def runtime_environment_for(self, container_id: str) -> Dict[str, Any]:
+        """Engine facts for the bundle: what ran, and what was enforced."""
+        entry = self.registry.get(container_id)
+        caps = self.enforceability
+        return {
+            "engine": self.name,
+            "apptainer": caps.to_dict() if caps else None,
+            "enforced": dict(entry.enforced) if entry else {},
+        }
+
+    def source_oci_digest_for(self, container_id: str) -> Optional[str]:
+        entry = self.registry.get(container_id)
+        return entry.source_digest if entry else None
+
+    # ------------------------------------------------------------- control
+
+    def stop(self, container_id: str, *, timeout: int) -> None:
+        """SIGTERM the process group, wait ≤ timeout. Idempotent."""
+        entry = self.registry.get(container_id)
+        if entry is None or not self._signal(entry, signal.SIGTERM):
+            return
+        deadline = time.monotonic() + max(0, timeout)
+        while time.monotonic() < deadline:
+            if self.inspect(container_id).state is ContainerState.EXITED:
+                return
+            time.sleep(0.05)
+
+    def kill(self, container_id: str) -> None:
+        entry = self.registry.get(container_id)
+        if entry is not None:
+            self._signal(entry, signal.SIGKILL)
+            child = self._children.get(container_id)
+            if child is not None:
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+    def remove(self, container_id: str, *, force: bool = False) -> None:
+        if force:
+            self.kill(container_id)
+        self.registry.tombstone(container_id)
+        self._children.pop(container_id, None)
+
+    @staticmethod
+    def _signal(entry: RunEntry, sig: int) -> bool:
+        if not entry.pid:
+            return False
+        try:
+            os.killpg(entry.pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False

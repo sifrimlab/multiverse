@@ -1,0 +1,16 @@
+name: MOFA
+version: 1.0.0
+contract_version: 2.0.0
+contract_status: v2-provisional
+supported_omics:
+  - any
+runtime:
+  image: multiverse-mofa:1.0.0
+hyperparameters_schema: store/models/mofa/hyperparameters.schema.json
+build:
+  context: ../../..
+  dockerfile: store/models/mofa/container/Dockerfile
+apptainer:
+  build_from: def_file
+  def_file: store/models/mofa/container/Singularity.def
+  gpu_required: false

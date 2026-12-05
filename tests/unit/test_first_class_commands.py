@@ -386,9 +386,11 @@ def test_top_level_dispatch_delegates_runner_commands(monkeypatch) -> None:
         return 7
 
     monkeypatch.setattr(cli_entrypoints, "_runner_cli_main", _fake_runner)
-    code = commands_main(["run", "--manifest", "m.yaml"])
+    code = commands_main(["register-dataset", "--manifest", "m.yaml", "--no-fingerprint"])
     assert code == 7
-    assert called == {"cmd": "run", "argv": ["--manifest", "m.yaml"]}
+    assert called == {"cmd": "register-dataset", "argv": ["--manifest", "m.yaml"]}
+    # `run` is a first-class command now (the previous runner is gone).
+    assert "run" not in cli_entrypoints.RUNNER_COMMANDS
 
 
 def test_pyproject_exposes_canonical_multiverse_script() -> None:

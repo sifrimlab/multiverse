@@ -19,12 +19,12 @@ contains no Docker, scvi-tools, or model-specific code.
 """
 
 from .api import KERNEL_VERBS, KernelAPI
-from .docker_executor import MvdDockerExecutor, build_executor_options
+from .docker_executor import (MvdContainerExecutor, MvdDockerExecutor,
+                             build_executor_options)
 from .events import EventKind, KernelEvent
 from .executor import NullRunExecutor, RunExecutor, SyntheticRunExecutor
 from .kernel import Kernel, KernelConfig
 from .runs import RunRecord, RunRegistry
-from .slurm_executor import MvdSlurmExecutor, build_slurm_executor_options
 from .state import (PROJECTION_STATUSES, STATE_TRANSITIONS, PrimaryState,
                     assert_valid_transition)
 
@@ -35,8 +35,8 @@ __all__ = [
     "KernelAPI",
     "KernelConfig",
     "KernelEvent",
+    "MvdContainerExecutor",
     "MvdDockerExecutor",
-    "MvdSlurmExecutor",
     "NullRunExecutor",
     "PROJECTION_STATUSES",
     "PrimaryState",
@@ -47,5 +47,4 @@ __all__ = [
     "SyntheticRunExecutor",
     "assert_valid_transition",
     "build_executor_options",
-    "build_slurm_executor_options",
 ]
