@@ -26,31 +26,29 @@ This guide covers how Multiverse turns a `run_manifest.yaml` into verified, repr
 
 ## Three Execution Paths, One Promotion Contract
 
-Regardless of where a container runs, every job passes through the same **Plan → Contract v2 Mount → Semantic Validation → Atomic Promotion Saga** pipeline and produces an identical `payload_digest`:
+Choose the launch command based on where the model will run. Docker and local Apptainer launch on the current host. `hpc submit` prepares jobs for Slurm, and the compute allocation runs Apptainer.
+
+| If you have | Launch with | What to look for |
+|---|---|---|
+| A host with Docker Engine | `multiverse run --backend docker` | The promoted bundle path in the run output |
+| A Linux host or interactive node with Apptainer | `multiverse run --backend apptainer` | The promoted bundle path in the run output |
+| A Slurm cluster with Apptainer and shared storage | `multiverse hpc submit` | Slurm job IDs, then bundle paths from `multiverse hpc collect` |
 
 ```mermaid
-flowchart LR
-    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
-    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
-    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
-    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
-    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
-    classDef proj fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,stroke-dasharray: 5 3,color:#111827
+flowchart TD
+    accTitle: Shared promotion across Docker, Apptainer and Slurm
+    accDescr: The benchmark plan can run through Docker, Apptainer on this host, or Apptainer inside a Slurm allocation. All three paths validate outputs before promoting a bundle.
 
-    M["run_manifest.yaml<br/>(v2 or auto-converted v1)"]:::control --> P["PlanService<br/>SPEC-01 Job ID · HKDF Seeds<br/>Grades (1-6) · Claim Boundary"]:::control
-
-    P -->|Path A: Docker| DA["RealDockerEngine<br/>Broker Admission · Labels & Leases<br/>--network none · mem_limit · GPU"]:::docker
-    P -->|Path B: Local Apptainer| LA["LocalApptainerEngine<br/>Digest SIF Cache · Isolation Probe<br/>Detached setsid Crash-Safe Wrapper"]:::hpc
-    P -->|Path C: HPC Slurm| FR["hpc submit -> frozen.json<br/>sbatch -> Compute Node:<br/>run-local + $TMPDIR SIF Checksum"]:::hpc
-
-    DA --> VAL{"Semantic Validation &<br/>Dual-Digest Check"}:::gate
-    LA --> VAL
-    FR --> VAL
-
-    VAL --> SAGA["PromotionSaga<br/>Atomic Stage & Rename"]:::gate
-    SAGA --> BUND[("Immutable Bundle<br/>{job_folder}/attempt-{id12}/<br/>Identical payload_digest")]:::truth
-    BUND -.-> IDX[("SQLite Index &<br/>MLflow Projection")]:::proj
+    PLAN["Resolve benchmark plan"] --> D["Docker"]
+    PLAN --> A["Local Apptainer"]
+    PLAN --> S["Freeze job → Slurm → Apptainer"]
+    D --> V["Validate outputs and image provenance"]
+    A --> V
+    S --> V
+    V --> B["Promote bundle"]
 ```
+
+All three paths use the same container I/O contract and promotion checks. Use `multiverse verify` to compare `payload_digest` values across successful bundles. Equal digests indicate that the result-bearing artifacts match byte for byte.
 
 ---
 
@@ -92,38 +90,34 @@ Key behaviors of `LocalApptainerEngine`:
 
 ## Path C: HPC Cluster — Slurm + Apptainer (Frozen Jobs)
 
-On multi-node HPC clusters, compute nodes typically lack internet access and share parallel filesystems (Lustre / GPFS) where `HOME` quotas are tight and metadata storms hurt performance. Multiverse uses a **Resolve-on-Submit, Execute-from-Frozen** architecture (`multiverse hpc submit` → `multiverse run-local` → `multiverse hpc collect`):
+Slurm queues jobs and starts an allocation when resources are available. Multiverse prepares the inputs at submission so the allocation can run using shared files. The three commands are `hpc submit`, `run-local`, and `hpc collect`.
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor User as Researcher / Ops
-    participant Login as Login Node<br/>(multiverse hpc submit)
-    participant FS as Shared Scratch<br/>(--workdir & SIF cache)
-    participant Slurm as Slurm Controller<br/>(sbatch / sacct)
-    participant Node as Compute Node Allocation<br/>(multiverse run-local)
+    accTitle: How a Multiverse job moves through Slurm
+    accDescr: The submitting host resolves inputs and writes the frozen job to shared storage. A Slurm allocation runs the frozen job with Apptainer and writes results back. Collection uses both Slurm accounting and the saved results.
 
-    User->>Login: multiverse hpc submit manifest.yaml --workdir /scratch/run --scheduler slurm
-    Login->>FS: Materialize SIF (by OCI digest or catalog SIF) & run Enforceability Probe
-    Login->>FS: Derive SPEC-01 job_id + HKDF seeds -> write signed frozen.json
-    Login->>FS: Journal reservation in workdir (honors --max-inflight)
-    Login->>Slurm: sbatch job script (partition, account, clusters, mem, gpus)
-    Slurm-->>Node: Allocate resources & start batch script (offline / air-gapped)
-    Node->>FS: Read frozen.json (ZERO tag resolution, pulls, or re-probing)
-    opt --stage-dir '$TMPDIR' enabled
-        Node->>Node: Copy SIF to node-local $TMPDIR & re-verify frozen sif_sha256
-    end
-    Node->>Node: Run LocalApptainerEngine (--containall) + PromotionSaga
-    Node->>FS: Write immutable bundle + result.json + wrapper exit file
-    User->>Login: multiverse hpc collect --workdir /scratch/run
-    Login->>Slurm: Query sacct (exit code, MaxRSS, OOM state)
-    Login->>FS: Reconcile wrapper exit file vs sacct, release reservations, update cohort.json
-    Login-->>User: Per-job status, failure triage & ready launch cohort for multiverse eval
+    participant Submit as Submitting host
+    participant Shared as Shared storage
+    participant Slurm
+    participant Compute as Compute allocation
+
+    Submit->>Shared: Resolve inputs and SIF, then write frozen.json
+    Submit->>Slurm: Submit batch script (sbatch)
+    Slurm->>Compute: Start allocation
+    Compute->>Shared: Read frozen job, dataset and SIF
+    Note over Compute: Optionally stage SIF to node-local scratch
+    Compute->>Compute: Verify SIF checksum and run Apptainer
+    Compute->>Shared: Save result.json and any promoted bundle
+    Submit->>Slurm: Collect job state and exit code (sacct)
+    Submit->>Shared: Reconcile results and update launch cohort
 ```
+
+The submitting host resolves job IDs and seeds, verifies asset digests, materializes images, and probes isolation. The allocation uses the saved inputs and probe results. It can execute without registry access when the dataset, assets, SIF, software environment, and workdir are available on shared storage. `frozen.json` includes a `frozen_digest` checksum. The batch wrapper writes a separate exit-code file for reconciliation with Slurm accounting.
 
 ### Standard Slurm Workflow
 
-Place datasets, `$MULTIVERSE_SIF_DIR`, `--workdir`, and your environment on a filesystem mounted on all compute nodes (e.g. `$VSC_DATA` / `$VSC_SCRATCH`):
+Use a filesystem mounted at the same path on the submitting host and all compute nodes for datasets, assets, SIFs, the Python environment, and `--workdir`. Pinned OCI pulls cache SIFs under `<state_root>/apptainer/sif/`. Replace `batch`, `my_project`, and the workdir with values for your site. If your site provides `singularity` as the executable, pass `--apptainer singularity` to `hpc submit`.
 
 ```bash
 # 1. Verify Apptainer + Slurm readiness (add --deep-slurm for a 1-second live allocation smoke test)
@@ -134,7 +128,7 @@ uv run multiverse hpc submit run_manifest.yaml \
   --workdir /scratch/mvr-run \
   --scheduler slurm \
   --partition batch \
-  --account <project> \
+  --account my_project \
   --time-minutes 120 \
   --mem-gb 32 \
   --cpus-per-task 8 \
@@ -213,10 +207,10 @@ Multiverse supports two ways to materialize `.sif` images, corresponding to stri
 
 ### 1. Canonical Strict Path: Derive from a Pinned OCI Digest (`ADR 0002`)
 
-Pulling a SIF from an immutable OCI manifest digest records `built_from = sha256:<digest>` in the catalog (`sif_materialized`), achieving **Grade 4 (strict-admissible)** provenance that is provably identical to Docker runs of the same digest:
+Pulling a SIF from an immutable OCI manifest digest records `built_from = sha256:<digest>` in the catalog (`sif_materialized`), giving the Apptainer runtime image **Grade 4** provenance. Docker can use the same OCI source digest. Set `PCA_OCI_REF` to your full registry reference in `name@sha256:…` form before running:
 
 ```bash
-uv run multiverse model build-sif --slug pca --from-digest ghcr.io/lab/multiverse-pca@sha256:<64-hex>
+uv run multiverse model build-sif --slug pca --from-digest "$PCA_OCI_REF"
 ```
 
 ### 2. Docker-Free Definition or Local Daemon Builds (Degraded Provenance)
@@ -234,7 +228,7 @@ make build-sifs SIF_OUTPUT_DIR=/scratch/sifs
 uv run multiverse model build-sif --slug pca --method def-file --output-dir /scratch/sifs --force
 ```
 
-> **Storage tip for HPC quotas:** The seven built-in scientific SIFs occupy ~15–20 GB combined. Set `MULTIVERSE_SIF_DIR=/scratch/<project>/sifs` (and optionally `APPTAINER_CACHEDIR` / `APPTAINER_TMPDIR` on scratch or node-local `$TMPDIR`) before building or launching `make gui` so `$HOME` or small `$VSC_DATA` quotas never fill up.
+> **Storage for SIFs:** `MULTIVERSE_SIF_DIR` controls the default destination for definition-file and Docker-daemon builds, evaluation images, and service images. OCI-derived model SIFs use `<state_root>/apptainer/sif/`. For Slurm, choose a shared filesystem with room for both image directories and the workdir.
 
 ---
 

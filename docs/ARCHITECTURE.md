@@ -1,6 +1,6 @@
 # Architecture
 
-This page is the architectural blueprint for Multiverse (`0.3.0+`), written for MLOps/platform engineers, research software engineers, and scientists who want to understand how the platform guarantees reproducibility across **Docker workstations**, **local Apptainer servers**, and **Slurm HPC clusters**.
+This page is the architectural blueprint for Multiverse (`0.3.0+`), written for MLOps/platform engineers, research software engineers, and scientists who want to understand how the platform records provenance and checks reproducibility across **Docker workstations**, **local Apptainer servers**, and **Slurm HPC clusters**.
 
 ---
 
@@ -12,7 +12,7 @@ This page is the architectural blueprint for Multiverse (`0.3.0+`), written for 
    - Run truth is an append-only kernel journal (`<state_root>/kernel/journal/`) paired with immutable promoted artifact bundles (`store/artifacts/`).
    - SQLite (`<state_root>/kernel/multiverse_state.db`), MLflow, and Optuna are **rebuildable projections**—never sources of scientific truth.
 3. **One container executor, pluggable `ContainerEngine`**: Docker (`RealDockerEngine`) and Apptainer (`LocalApptainerEngine`) share the exact same `MvdContainerExecutor`, `DockerSupervisor`, `ResourceBroker`, cancellation saga, and `PromotionSaga`—wired in a single composition root (`multiverse.app.compose.build_kernel`).
-4. **Schedulers are never executors ("Resolve-on-Submit, Execute-from-Frozen")**: On HPC clusters, Slurm does not run a separate orchestrator that re-resolves tags or seeds. `multiverse hpc submit` freezes every decision once on the submitting host into `frozen.json`; each Slurm allocation runs the identical local Apptainer path (`multiverse run-local`), guaranteeing **identical `payload_digest`**.
+4. **Schedulers are never executors ("Resolve-on-Submit, Execute-from-Frozen")**: On HPC clusters, Slurm does not run a separate orchestrator that re-resolves tags or seeds. `multiverse hpc submit` freezes every decision once on the submitting host into `frozen.json`; each Slurm allocation uses the same frozen-job execution path (`multiverse run-local`) as the local scheduler adapters. Compare result-bearing artifacts using `payload_digest`.
 5. **Single OCI source of truth & dual-digest provenance (`ADR 0002`)**: Strict runs derive both Docker containers and Apptainer `.sif` files from one pinned OCI manifest digest (`name@sha256:...`). Apptainer bundles record both the runtime SIF SHA-256 witness and `built_from = <source_oci_digest>`, checked before promotion.
 6. **Honest enforceability**: Rootless Apptainer on shared clusters cannot always enforce every kernel namespace or cgroup cap that a root Docker daemon enforces. `LocalApptainerEngine` probes real host capabilities up front—refusing unenforceable isolation under `--strict`, or stamping exact enforced vs. unenforced facts in degraded mode.
 
@@ -150,7 +150,7 @@ To add Apptainer without duplicating state-machine logic, `LocalApptainerEngine`
 | **`apptainer exec` blocks synchronously** | Spawns a detached session (`setsid sh -c 'apptainer exec ... > container.log 2>&1; printf %s "$?" > exit.tmp && mv exit.tmp exit'`). Returns immediately with `apptainer-<physical_attempt_id>`. |
 | **Orchestrator / GUI crash mid-run** | Because the wrapper runs in its own session/process group (`pgid`) and owns the atomic `exit` file, a restarted daemon reconciles live (`os.kill(pgid, 0)`) or finished runs without losing exit codes. |
 | **Global crash-recovery query (`list_by_labels`)** | Maintains an atomic engine-global JSON registry at `<state_root>/apptainer/runs/<container_id>.json`. Entries are tombstoned (not unlinked) on removal so `sif_digest_for()` remains available during promotion. |
-| **`$HOME` quota exhaustion on HPC** | Redirects `APPTAINER_CACHEDIR` and `APPTAINER_TMPDIR` to `<state_root>/apptainer/{cache,tmp}` (or user-configured scratch via `MULTIVERSE_SIF_DIR`), never `$HOME`. |
+| **`$HOME` quota exhaustion on HPC** | Defaults `APPTAINER_CACHEDIR` and `APPTAINER_TMPDIR` to `<state_root>/apptainer/{cache,tmp}` for OCI pulls. `MULTIVERSE_SIF_DIR` sets the output directory for definition-file builds and service or evaluation SIFs. |
 | **Host environment leakage** | Launches with `--containall` / `--cleanenv` and never `chmod 0777`s shared HPC workspaces (Apptainer runs natively as the invoking user). The executor is the sole source of container env. |
 
 ### The Enforceability Matrix (`multiverse/apptainer/probe.py`)
@@ -174,17 +174,17 @@ Instead of driving Apptainer remotely or re-resolving manifests inside a compute
 
 1. **On the submitting/login host (`multiverse hpc submit`)**:
    - `PlanService` expands the manifest into `PlannedJob` cells with canonical SPEC-01 `job_id`s and HKDF seed tables.
-   - `multiverse.app.frozen.freeze()` materializes the SIF into the digest-keyed cache, runs the enforceability probe, verifies asset digests, journals a broker reservation in `--workdir`, and writes an immutable `frozen.json` (signed by `frozen_digest`).
+   - `multiverse.app.frozen.freeze()` materializes the SIF into the digest-keyed cache, runs the enforceability probe, verifies asset digests, journals a broker reservation in `--workdir`, and writes `frozen.json` with a `frozen_digest` checksum.
    - `SlurmAdapter` submits a lightweight `sbatch` script (honoring `--partition`, `--account`, `--qos`, `--clusters`, `--time-minutes`, `--mem-gb`, `--cpus-per-task`, `--gpus`, and per-job `slurm:` overrides).
 2. **Inside the Slurm compute allocation (`multiverse run-local frozen.json`)**:
    - Makes **zero resolution decisions**: no network pulls, no tag lookups, no re-probing, no seed re-derivation.
    - Optionally stages the `.sif` to fast node-local scratch (`--stage-dir '$TMPDIR'`) and **re-verifies `sif_sha256`** after copy before execution.
    - Instantiates an allocation-local kernel with `LocalApptainerEngine`, runs `MvdContainerExecutor` + `PromotionSaga`, and writes `result.json` + the promoted bundle.
 3. **Collection & Accounting Reconciliation (`multiverse hpc collect`)**:
-   - Queries `sacct` (preserving `--clusters` on multi-cluster sites like VSC `wice`/`genius`) and reconciles scheduler accounting against the container wrapper's own exit file—automatically classifying OOM kills (`resource_kill`) and flagging any scheduler-vs-wrapper disagreement (`infrastructure`).
+   - Queries `sacct` (preserving `--clusters` on multi-cluster sites like VSC `wice`/`genius`) and reconciles scheduler accounting against the container wrapper's own exit file—recording whether Slurm reported `OUT_OF_MEMORY` and flagging exit-code disagreements.
    - Releases reservations and populates `<workdir>/.multiverse/launches/<launch_id>/cohort.json` so `multiverse eval` and `multiverse report` work identically to local runs.
 
-> **Equivalence Gate:** `tests/unit/test_local_vs_scheduler_equivalence.py` and `scripts/release/check_slurm_equivalence.sh` verify that running one `frozen.json` locally (`LocalAdapter`), serially (`LocalBatchAdapter`), and through Slurm (`SlurmAdapter`) yields the **exact same `payload_digest`**.
+> **Equivalence checks:** `tests/unit/test_local_vs_scheduler_equivalence.py` compares result digests for a deterministic fixture across local, serial, and simulated Slurm execution. `scripts/release/check_slurm_equivalence.sh` runs the check on a real allocation. Matching result digests establish byte-for-byte agreement for the measured outputs.
 
 ---
 

@@ -54,39 +54,31 @@ flowchart LR
     SDK --> CKP
 ```
 
-No host filesystem paths ever appear inside model code. The exact same image runs unchanged on a developer laptop, a shared Linux server, and an air-gapped HPC compute node.
+The model reads and writes the same container paths on all three targets. An offline compute node uses the SIF prepared on the submitting host.
 
 ---
 
 ## Single OCI Source & Dual-Digest Provenance (`ADR 0002`)
 
-How do you prove that an Apptainer `.sif` run on a university Slurm cluster executed the exact same model code as a Docker run on a workstation?
-
-Multiverse anchors strict container identity to a **single OCI manifest digest**, while remaining pragmatic for local exploratory builds:
+A strict run anchors model identity to a pinned OCI manifest digest. Apptainer also records the SHA-256 of the SIF it executed. A definition-file build records the SIF checksum and runs with degraded provenance.
 
 ```mermaid
 flowchart TD
-    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
-    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
-    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
-    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
-    classDef proj fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,stroke-dasharray: 5 3,color:#111827
+    accTitle: How Docker and Apptainer record image provenance
+    accDescr: A pinned OCI digest identifies the source image for both runtimes. Apptainer records the executed SIF checksum and links it to that source. A definition-file SIF records only its own checksum.
 
-    OCI["Pinned OCI Manifest Digest<br/>ghcr.io/lab/model@sha256:8f3c...<br/>(Grade 6: registry_digest)"]:::truth
-
-    OCI -->|Docker pull by digest| D_STRICT["Docker Strict Run<br/>image_identity: registry_digest<br/>(Grade 6 — Strict-Admissible)"]:::docker
-    OCI -->|multiverse model build-sif --from-digest| A_STRICT["Apptainer Dual-Digest SIF<br/>Cache: apptainer/sif/{oci-digest}.sif<br/>runtime_image_identity: sif_digest<br/>built_from: sha256:8f3c...<br/>(Grade 4 — Strict-Admissible)"]:::hpc
-
-    DEF["Local Dockerfile or Singularity.def<br/>(Fast local / cluster dev without registry)"]:::proj
-    DEF -->|make build-pca / make build-sif| DEG["Exploratory Degraded Run<br/>Docker local tag (Grade 1-2) or<br/>SIF without built_from (Grade 3)<br/>(Requires --accept-degraded on HPC)"]:::proj
-
-    D_STRICT --> VER{"Promotion & Reviewer Audit<br/>multiverse verify"}:::gate
-    A_STRICT --> VER
-    DEG --> VER
+    OCI["Pinned OCI manifest digest"] --> D["Docker pulls by digest"]
+    OCI --> A["Apptainer materializes a SIF"]
+    A --> LINK["SIF checksum + built_from OCI digest"]
+    DEF["Build SIF from Singularity.def"] --> LOCAL["SIF checksum only"]
 ```
 
-- **Publication runs (Grades 4–6)**: Derive SIFs from a pinned OCI digest (`uv run multiverse model build-sif --slug <slug> --from-digest <repo>@sha256:<hex>`). At promotion, Multiverse verifies `runtime_image_identity.built_from == image_identity.value`.
-- **Exploratory runs (Grades 1–3)**: Build directly from `Dockerfile` (`make build-<slug>`) or `Singularity.def` (`make build-sif slug=<slug>`). Multiverse never silently hides the missing registry link—it stamps the bundle's grade and claim boundary honestly.
+| Apptainer image | What the bundle records | How to run |
+|---|---|---|
+| SIF pulled from a pinned OCI digest | `image_identity` names the OCI source. `runtime_image_identity` records the SIF checksum and a `built_from` digest that must match the source (runtime Grade 4). | `uv run multiverse model build-sif --slug pca --from-digest "$PCA_OCI_REF"`, with `PCA_OCI_REF` set to your pinned registry reference. Strict execution also checks job provenance and host network isolation. |
+| SIF built from a definition file | The runtime records the SIF checksum (Grade 3). | `make build-sif slug=pca SIF_METHOD=def-file`, then launch with `--accept-degraded`. |
+
+Use `multiverse verify` on a promoted bundle to check these identities and its artifact checksums. Compare the result digests separately when testing whether two runs produced matching outputs.
 
 ---
 

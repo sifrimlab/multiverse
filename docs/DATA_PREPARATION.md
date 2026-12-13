@@ -73,7 +73,7 @@ manifest = {
     "name": "PBMC RNA",
     "omics": ["rna"],
     "raw_files": {"rna": "data/rna.h5ad"},
-    "metadata_keys": {"batch": "batch", "cell_type": "cell_type"},
+    "metadata_keys": {"batch_key": "batch", "cell_type_key": "cell_type"},
 }
 with open(dataset_dir / "dataset.yaml", "w") as f:
     yaml.safe_dump(manifest, f, sort_keys=False)
@@ -103,7 +103,7 @@ manifest = {
     "name": "PBMC Multiome RNA+ATAC",
     "omics": ["rna", "atac"],
     "processed_path": "data/processed.h5mu",
-    "metadata_keys": {"batch": "batch", "cell_type": "cell_type"},
+    "metadata_keys": {"batch_key": "batch", "cell_type_key": "cell_type"},
 }
 with open(dataset_dir / "dataset.yaml", "w") as f:
     yaml.safe_dump(manifest, f, sort_keys=False)
@@ -115,7 +115,7 @@ with open(dataset_dir / "dataset.yaml", "w") as f:
 
 ## Register & Read Embeddings Back into Jupyter
 
-Register via the GUI **Catalog** view or CLI (`uv run multiverse data register --slug pbmc_multiome`). After a benchmark run reaches `ARTIFACT_SUCCESS`, load `/latent` back into Scanpy:
+Register via the GUI **Catalog** view or CLI (`uv run multiverse data register --slug pbmc_multiome`). After a benchmark run reaches `ARTIFACT_SUCCESS`, copy its bundle path from the results and load `/latent` back into Scanpy. The RNA modality must contain the same observations in the same order as the benchmark input.
 
 ```python
 from pathlib import Path
@@ -123,15 +123,15 @@ import h5py
 import mudata as md
 import scanpy as sc
 
-bundle_dir = Path(
-    "store/artifacts/run_output/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>"
-)
+bundle_dir = Path("/path/to/promoted/bundle")
 
 with h5py.File(bundle_dir / "embeddings.h5", "r") as f:
     latent = f["latent"][:]
 
 mdata = md.read_h5mu("store/datasets/pbmc_multiome/data/processed.h5mu")
 adata = mdata["rna"].copy()
+assert adata.obs_names.equals(mdata.obs_names)
+adata.obs[["batch", "cell_type"]] = mdata.obs[["batch", "cell_type"]]
 adata.obsm["X_multiverse_multivi"] = latent
 
 sc.pp.neighbors(adata, use_rep="X_multiverse_multivi")

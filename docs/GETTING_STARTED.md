@@ -8,39 +8,15 @@ This tutorial walks through your first complete Multiverse benchmark—from savi
 
 ```mermaid
 flowchart TD
-    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
-    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
-    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
-    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    accTitle: Your first PCA benchmark
+    accDescr: Save and register the dataset, write a benchmark manifest, and choose a runtime. Successful runs produce an embedding for plotting and cohort evaluation.
 
-    S0{"Where are you running?"}:::control
-    S0 -->|Workstation with Docker| B_DOC["make bootstrap-docker<br/>make build-pca && make setup-docker"]:::docker
-    S0 -->|Linux / HPC with Apptainer| B_APP["make bootstrap-apptainer<br/>make build-sif slug=pca && make setup"]:::hpc
-
-    B_DOC --> S1
-    B_APP --> S1
-
-    S1["Step 1–2: Save AnnData / MuData<br/>+ dataset.yaml from Jupyter"]:::bio
-    S2["Step 3: Register & Fingerprint Dataset<br/>(GUI Catalog or multiverse data register)"]:::control
-    S3["Step 4: Build Manifest v2<br/>(GUI Configure: dataset × model × replicates)"]:::control
-
-    S1 --> S2 --> S3
-
-    S3 --> EX{"Execute Benchmark (Step 5)"}:::control
-    EX -->|Workstation Daemon / CLI| R_DOC["Docker Container Run"]:::docker
-    EX -->|Single-Node Apptainer| R_APP["Local Apptainer SIF Run"]:::hpc
-    EX -->|Multi-Node Cluster| R_SLM["Frozen Slurm Submission<br/>(hpc submit -> hpc collect)"]:::hpc
-
-    R_DOC --> BUND
-    R_APP --> BUND
-    R_SLM --> BUND
-
-    BUND[("Immutable Bundle (ARTIFACT_SUCCESS)<br/>embeddings.h5 + artifact_manifest.json")]:::truth
-    S6["Step 6: Containerized scIB Evaluation & Report<br/>(GUI Report or multiverse eval + multiverse report)"]:::control
-    S7["Step 7: Load embeddings.h5['latent']<br/>Back into Jupyter / Scanpy"]:::bio
-
-    BUND --> S6 --> S7
+    PREP["Save data and dataset.yaml"] --> REG["Register and fingerprint dataset"]
+    REG --> RECIPE["Write a PCA benchmark manifest"]
+    RECIPE --> RUN["Choose Docker, local Apptainer, or Slurm"]
+    RUN --> BUNDLE["Find the promoted embedding bundle"]
+    BUNDLE --> SCIB["Evaluate and report the cohort"]
+    BUNDLE --> PLOT["Load the embedding into Scanpy"]
 ```
 
 ---
@@ -49,6 +25,12 @@ flowchart TD
 
 You need **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/), plus **either** Docker **or** Apptainer (or Singularity).
 
+From the repository root, export the same state root that Make uses by default. Keep it set for registration, GUI and CLI commands. On Slurm, run from a checkout on storage accessible to the compute nodes.
+
+```bash
+export MULTIVERSE_STATE_DIR="$PWD"
+```
+
 ### Option A: Workstation with Docker
 
 ```bash
@@ -56,18 +38,18 @@ make bootstrap-docker       # install deps + Docker SDK, initialize state root, 
 make build-pca              # build the fast PCA baseline image (or `make build-all`)
 make build-evaluate         # optional: prebuild the scIB evaluation image
 make services-up            # optional: start MLflow (:25000) and Optuna Dashboard (:28080)
-make setup-docker           # optional: install Streamlit GUI extras
+make setup-docker           # install dependencies for raw-file preprocessing and host evaluation
 make gui                    # launch Streamlit on http://localhost:28501
 ```
 
 ### Option B: Docker-Free Server or Slurm HPC Cluster (Apptainer)
 
-On a cluster, run heavy SIF builds and the GUI on an interactive compute node (never fill a small `$HOME` quota—point `MULTIVERSE_SIF_DIR` at project scratch if needed):
+On a cluster, follow your site’s policy for builds and the GUI. Replace `my_project` with a writable shared scratch directory if you set `MULTIVERSE_SIF_DIR`. The digest-pull cache lives under `$MULTIVERSE_STATE_DIR/apptainer/sif/`.
 
 ```bash
-export MULTIVERSE_SIF_DIR=/scratch/<project>/multiverse-sifs   # optional, saves quota
+export MULTIVERSE_SIF_DIR=/scratch/my_project/multiverse-sifs   # optional, saves quota
 make bootstrap-apptainer    # verify uv + apptainer, initialize state root, register models
-make setup                  # optional: install Streamlit GUI extras
+make setup                  # install dependencies for raw-file preprocessing and host evaluation
 make build-sif slug=pca     # build PCA SIF from Singularity.def (no Docker daemon needed)
 
 # Optional sanity check for Apptainer (or Slurm + Apptainer):
@@ -118,8 +100,8 @@ dataset_dir = Path("store/datasets/pbmc_multiome")
 (dataset_dir / "data").mkdir(parents=True, exist_ok=True)
 
 mdata = md.MuData({"rna": adata_rna, "atac": adata_atac})
-mdata.obs["batch"] = adata_rna.obs["donor_id"].astype(str)
-mdata.obs["cell_type"] = adata_rna.obs["cell_type"].astype(str)
+mdata.obs["batch"] = adata_rna.obs["donor_id"].reindex(mdata.obs_names).astype("string")
+mdata.obs["cell_type"] = adata_rna.obs["cell_type"].reindex(mdata.obs_names).astype("string")
 mdata.write_h5mu(dataset_dir / "data" / "processed.h5mu")
 ```
 
@@ -136,7 +118,7 @@ manifest = {
     "name": "PBMC RNA",
     "omics": ["rna"],
     "raw_files": {"rna": "data/rna.h5ad"},
-    "metadata_keys": {"batch": "batch", "cell_type": "cell_type"},
+    "metadata_keys": {"batch_key": "batch", "cell_type_key": "cell_type"},
 }
 with open("store/datasets/pbmc_rna/dataset.yaml", "w") as f:
     yaml.safe_dump(manifest, f, sort_keys=False)
@@ -144,8 +126,8 @@ with open("store/datasets/pbmc_rna/dataset.yaml", "w") as f:
 
 If you already saved `data/processed.h5mu` (`pbmc_multiome` above), declare `processed_path: "data/processed.h5mu"` instead of `raw_files` to skip preprocessing.
 
-- **`batch`** names the technical covariate (donor, lane, chemistry) that batch-correction metrics evaluate.
-- **`cell_type`** names the biological annotation used by supervised bio-conservation metrics.
+- **`metadata_keys.batch_key`** names the technical covariate (donor, lane, chemistry) that batch-correction metrics evaluate.
+- **`metadata_keys.cell_type_key`** names the biological annotation used by supervised bio-conservation metrics.
 - If either column is absent or has only a single group, models still run normally and `MetricPlan` marks inapplicable metric families as `N/A` with a clear reason—Multiverse never invents biological labels.
 
 ---
@@ -164,6 +146,7 @@ If you already saved `data/processed.h5mu` (`pbmc_multiome` above), declare `pro
 ```bash
 uv run multiverse data register --slug pbmc_rna
 uv run multiverse data preprocess --slug pbmc_rna   # only needed for raw_files datasets
+uv run multiverse catalog fingerprint pbmc_rna
 uv run multiverse catalog list
 ```
 
@@ -178,7 +161,20 @@ uv run multiverse catalog list
    - Optionally tick **tune** on parameters to configure an **Optuna sweep**.
 4. Set an **Experiment** name and **Global seed**, then click **Generate manifest** and **Proceed to Run**.
 
-*(Prefer authoring YAML directly? Run `uv run multiverse manifest template --task embedding` to generate a commented `schema_version: 2` manifest.)*
+For the CLI, save this as `pca-benchmark.yaml`. If you registered the multimodal example, use `pbmc_multiome` as the dataset slug and update the commands in Step 3 to match. Set `n_components` below the smaller of your cell and feature counts.
+
+```yaml
+schema_version: 2
+experiment: first-pca-benchmark
+global_seed: 42
+jobs:
+  - dataset: pbmc_rna
+    model: pca
+    params:
+      n_components: 10
+```
+
+Explore additional fields with `uv run multiverse manifest template --task embedding`.
 
 ---
 
@@ -186,26 +182,26 @@ uv run multiverse catalog list
 
 ### In the Streamlit GUI
 
-1. In the sidebar, click **Start Docker daemon** or **Start Apptainer daemon** if none is running (for `.def`-built SIFs in Apptainer mode, leave *Accept degraded images* ticked).
+1. For a run on this machine, start the **Docker daemon** or **Apptainer daemon** from the sidebar. For a `.def`-built SIF, leave *Accept degraded images* ticked. A Slurm submission uses Slurm to start the allocation.
 2. In the **Run** view, review the dry-run **Plan** (canonical SPEC-01 job IDs, derived seeds, reproducibility grades) and the broker **Admission Preview** (RAM waves and GPU checks).
 3. Submit:
    - **On this machine (Docker or local Apptainer)**: Click **Submit to daemon**.
    - **On a Slurm cluster (Apptainer mode)**: Switch **Run on** to **Slurm**, fill in your shared `workdir`, `partition`, and `account`, and submit (`multiverse hpc submit` runs detached).
-4. Follow live state transitions (`PENDING → ADMITTED → RUNNING → EVALUATING → PROMOTING → ARTIFACT_SUCCESS`).
+4. Follow the run in **Results**. A successful attempt reaches `ARTIFACT_SUCCESS` after promotion. Scheduled runs appear under **Slurm jobs**, where you can collect completed allocations.
 
 ### From the CLI
 
 ```bash
 # Workstation Docker:
-uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output
+uv run multiverse run --backend docker --manifest pca-benchmark.yaml --output store/artifacts/run_output
 
 # Single-host Apptainer (with a .def-built SIF):
 uv run multiverse run --backend apptainer --accept-degraded \
-  --manifest run_manifest.yaml --output store/artifacts/run_output
+  --manifest pca-benchmark.yaml --output store/artifacts/run_output
 
-# HPC Slurm + Apptainer:
-uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
-  --scheduler slurm --partition batch --account <project> --accept-degraded
+# HPC Slurm + Apptainer. Replace the partition, account, and shared workdir.
+uv run multiverse hpc submit pca-benchmark.yaml --workdir /scratch/mvr-run \
+  --scheduler slurm --partition batch --account my_project --accept-degraded
 uv run multiverse hpc collect --workdir /scratch/mvr-run
 ```
 
@@ -218,19 +214,21 @@ Once runs reach `ARTIFACT_SUCCESS`, score all cohort embeddings together using t
 1. Open the **Report** view in the GUI (or **Results → Slurm jobs → Collect**, then **Report**) and click **Evaluate the latest launch**.
 2. Inspect the `scIB` comparison table, bio-conservation and batch-correction plots, and download **CSV** or **LaTeX** (`booktabs`) tables.
 
-From the CLI:
+From the CLI, use the same directory you passed to `run --output` or `hpc submit --workdir`. For Slurm, collect the completed jobs before evaluating.
 
 ```bash
-uv run multiverse eval --backend auto --output store/artifacts/run_output
-uv run multiverse report --output store/artifacts/run_output --csv report.csv --latex report.tex
+output=store/artifacts/run_output  # use your --workdir for Slurm
+backend=apptainer                  # use docker for the Docker path
+uv run multiverse eval --backend "$backend" --output "$output"
+uv run multiverse report --output "$output" --csv report.csv --latex report.tex
 ```
 
 ### Understanding Bundle & Evaluation Layouts
 
-Each promoted attempt gets its own immutable directory under deterministic job folders:
+Each successful attempt has its own promoted bundle. Use the artifact directory printed by `run` or `hpc collect`, or shown in the GUI **Results** view. A local CLI run uses the following layout:
 
 ```text
-<output-dir>/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/
+<output-dir>/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/
   artifact_manifest.json      # digests, noun grades, runtime isolation & hardware facts
   artifact_manifest.sha256    # tamper-evident sidecar checksum
   job_spec.json               # exact host-path-free spec & HKDF seed table
@@ -257,21 +255,23 @@ Launch-scoped evaluation files sit alongside the cohort so promoted bundles are 
 
 ## Step 7: Bring Embeddings Back to Jupyter
 
-Copy the bundle path from the **Results** view (or CLI output) and attach `/latent` directly to `.obsm`:
+Copy the promoted bundle path and attach `/latent` to the same observations, in the same order, as the dataset used by the run. The example uses the processed MuData file created in Step 3. For the multimodal example, change the dataset path and use the modality you want to plot.
 
 ```python
 from pathlib import Path
 import h5py
+import mudata as md
 import scanpy as sc
 
-bundle_dir = Path(
-    "store/artifacts/run_output/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>"
-)
+bundle_dir = Path("/path/to/promoted/bundle")
 
 with h5py.File(bundle_dir / "embeddings.h5", "r") as f:
     embedding = f["latent"][:]
 
-adata = sc.read_h5ad("store/datasets/pbmc_rna/data/rna.h5ad")
+mdata = md.read_h5mu("store/datasets/pbmc_rna/data/processed.h5mu")
+adata = mdata.mod["rna"].copy()
+assert adata.obs_names.equals(mdata.obs_names)
+adata.obs[["batch", "cell_type"]] = mdata.obs[["batch", "cell_type"]]
 adata.obsm["X_multiverse_pca"] = embedding
 
 sc.pp.neighbors(adata, use_rep="X_multiverse_pca")
@@ -302,7 +302,7 @@ uv run multiverse verify <bundle-dir>
 uv run multiverse bundle export <bundle-dir> --output supplementary_run.tar.gz
 ```
 
-Archive `run_manifest.yaml`, `evaluation_report.json`, the LaTeX/CSV output of `multiverse report`, and exported bundle archives with your Supplementary Material.
+Archive `pca-benchmark.yaml`, `evaluation_report.json`, the LaTeX/CSV output of `multiverse report`, and exported bundle archives with your Supplementary Material.
 
 ## Where to Go Next
 

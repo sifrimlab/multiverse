@@ -21,58 +21,19 @@ The goal is simple: **run a defensible benchmark on your laptop or your universi
 ## System Overview: The Bridge Between Two Notebooks
 
 ```mermaid
-flowchart LR
-    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
-    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
-    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
-    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
-    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
+flowchart TD
+    accTitle: From prepared data to benchmark results
+    accDescr: Prepared data and a benchmark recipe feed one of three execution paths. Each successful path produces an embedding bundle for notebook analysis and cohort scoring.
 
-    subgraph NB1["1. Curate in Jupyter / R"]
-        direction TB
-        A["AnnData (.h5ad) / MuData (.h5mu)<br/>rna · atac · adt"]:::bio
-        B["dataset.yaml<br/>batch_key & cell_type_key"]:::bio
-    end
-
-    subgraph MVR["2. Multiverse Control Plane (CLI & Streamlit GUI)"]
-        direction TB
-        CAT[("Hash-Chained Catalog<br/>catalog/events.jsonl")]:::truth
-        PLAN["Manifest v2 & PlanService<br/>SPEC-01 Job IDs + HKDF Seeds"]:::control
-
-        subgraph RUNTIMES["Zero-Path Container Execution (Contract v2)"]
-            direction TB
-            RT_D["Workstation Docker<br/>RealDockerEngine"]:::docker
-            RT_A["Local Apptainer (No Docker)<br/>LocalApptainerEngine + SIF"]:::hpc
-            RT_S["HPC Slurm + Apptainer<br/>Frozen Job -> sbatch -> run-local"]:::hpc
-        end
-
-        PROM{"Promotion Saga &<br/>Dual-Digest Check"}:::gate
-        BUN[("Immutable Bundle<br/>embeddings.h5 + manifest.sha256")]:::truth
-        EVAL["Containerized scIB Evaluator<br/>(Docker Image or Apptainer SIF)"]:::gate
-    end
-
-    subgraph NB2["3. Interpret & Publish"]
-        direction TB
-        JUP["Back to Scanpy / Muon<br/>adata.obsm['X_multiverse_*']"]:::bio
-        REP["Statistical Report<br/>mean ± SD · Permutation Tests · LaTeX"]:::bio
-        VER["Reviewer Verification<br/>Bundle Checksums & Claim Boundary"]:::truth
-    end
-
-    A --> CAT
-    B --> CAT
-    CAT --> PLAN
-    PLAN --> RT_D
-    PLAN --> RT_A
-    PLAN --> RT_S
-    RT_D --> PROM
-    RT_A --> PROM
-    RT_S --> PROM
-    PROM --> BUN
-    BUN --> EVAL
-    BUN --> JUP
-    EVAL --> REP
-    BUN --> VER
+    INPUT["Prepared dataset + benchmark recipe"] --> TARGET{"Where will the model run?"}
+    TARGET --> D["Docker<br/>Workstation"]
+    TARGET --> A["Apptainer<br/>Single Linux host"]
+    TARGET --> S["Apptainer<br/>Slurm allocation"]
+    D --> BUNDLE["Validated embedding bundle"]
+    A --> BUNDLE
+    S --> BUNDLE
+    BUNDLE --> NOTEBOOK["Explore embeddings in a notebook"]
+    BUNDLE --> REPORT["Score the cohort with scIB"]
 ```
 
 ---
@@ -82,7 +43,7 @@ flowchart LR
 | If you are a... | What Multiverse gives you |
 |---|---|
 | **Bioinformatician / Computational Biologist** | Keep doing exploratory biology in Scanpy, Seurat, Muon, and Jupyter. Compare PCA, MOFA, MultiVI, TotalVI, Mowgli, Cobolt, or your own wrapped Python script (`multiverse model wrap`) through a guided GUI or a single YAML recipe—on a workstation or a shared Slurm cluster—and receive cell-aligned `embeddings.h5` matrices, `scIB` bio-conservation & batch-correction scores, and publication-ready LaTeX `booktabs` tables. |
-| **MLOps / HPC Platform Engineer** | A clean, layered Python control plane (`multiverse.app`) over an event-sourced kernel (`mvd`): hash-chained catalog (`catalog/events.jsonl`), append-only run journal, rebuildable SQLite query index, single OCI digest source of truth (`ADR 0002`), daemonless `LocalApptainerEngine` with live isolation probing and crash-surviving wrappers, air-gap-safe **frozen Slurm jobs** guaranteeing local-vs-cluster payload equivalence, and containerized evaluation/observability across both Docker and Apptainer. |
+| **MLOps / HPC Platform Engineer** | A clean, layered Python control plane (`multiverse.app`) over an event-sourced kernel (`mvd`): hash-chained catalog (`catalog/events.jsonl`), append-only run journal, rebuildable SQLite query index, single OCI digest source of truth (`ADR 0002`), daemonless `LocalApptainerEngine` with live isolation probing and crash-surviving wrappers, **frozen Slurm jobs** that carry resolved inputs into offline allocations, and containerized evaluation/observability across both Docker and Apptainer. |
 
 ### Division of Responsibilities
 
@@ -113,10 +74,18 @@ flowchart LR
 
 **Prerequisites:** Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
+Run these commands from the repository root. Keep Make and direct CLI commands pointed at the same catalog.
+
+```bash
+export MULTIVERSE_STATE_DIR="$PWD"
+```
+
+The commands below use the registered `pbmc_rna` dataset and `pca` model from the [Getting Started tutorial](docs/GETTING_STARTED.md#step-4-configure-the-benchmark-recipe). Create `pca-benchmark.yaml` there before launching.
+
 Choose the execution backend that matches your machine:
 
 - **Path A — Workstation with Docker**: Docker Engine + Compose v2.
-- **Path B — Docker-Free Linux / Workstation with Apptainer**: `apptainer` (or `singularity`) on `PATH`. No root or Docker daemon needed.
+- **Path B — Docker-Free Linux / Workstation with Apptainer**: `apptainer` (or `singularity`) on `PATH`. Runs as your user with a site-provided installation.
 - **Path C — HPC Cluster with Slurm + Apptainer**: `apptainer` (or `singularity`) plus Slurm (`sbatch`, `sacct`, `scancel`) on a shared filesystem.
 
 ### Path A: Docker Workstation
@@ -124,15 +93,15 @@ Choose the execution backend that matches your machine:
 ```bash
 make bootstrap-docker   # install deps + Docker SDK, initialize state root, register models
 make build-pca          # build one baseline image (or `make build-all` for every model + evaluator)
-make services-up        # optional: MLflow on :25000 and Optuna Dashboard on :28080
-make setup-docker       # optional: Streamlit GUI and host-evaluation extras
+make services-up       # optional: MLflow on :25000 and Optuna Dashboard on :28080
+make setup-docker      # optional: Streamlit GUI and host-evaluation extras
 make gui                # launch Streamlit GUI on http://localhost:28501
 ```
 
 Headless CLI run:
 
 ```bash
-uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output
+uv run multiverse run --backend docker --manifest pca-benchmark.yaml --output store/artifacts/run_output
 ```
 
 ### Path B: Local Apptainer (No Docker Daemon)
@@ -140,13 +109,13 @@ uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_
 ```bash
 make bootstrap-apptainer
 make setup              # optional: Streamlit GUI + evaluation extras
-# Derive a strict-provenance SIF from a pinned OCI digest (recommended for publications):
-uv run multiverse model build-sif --slug pca --from-digest ghcr.io/lab/pca@sha256:<digest>
-# Or build locally from the bundled Singularity.def (degraded provenance; opt in at run time):
+# Build locally from the bundled Singularity.def (degraded provenance):
 make build-sif slug=pca
 uv run multiverse run --backend apptainer --accept-degraded \
-  --manifest run_manifest.yaml --output store/artifacts/run_output
+  --manifest pca-benchmark.yaml --output store/artifacts/run_output
 ```
+
+For a SIF linked to a pinned OCI image, see [Single OCI source and dual-digest provenance](docs/MODEL_CONTAINERS.md#single-oci-source--dual-digest-provenance-adr-0002).
 
 ### Path C: HPC Cluster (Slurm + Apptainer)
 
@@ -157,9 +126,10 @@ make bootstrap-apptainer
 make build-sif slug=pca            # or pull by OCI digest with `multiverse model build-sif --from-digest ...`
 uv run multiverse doctor --backend slurm
 
-# Submit frozen jobs to Slurm (add --accept-degraded only for .def-built SIFs without an OCI digest):
-uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
-  --scheduler slurm --partition batch --account <project> --accept-degraded
+# This example opts into degraded provenance for the definition-file build.
+# Replace batch and my_project with your site partition and account.
+uv run multiverse hpc submit pca-benchmark.yaml --workdir /scratch/mvr-run \
+  --scheduler slurm --partition batch --account my_project --accept-degraded
 
 # Reconcile completed allocations with Slurm accounting and populate the launch cohort:
 uv run multiverse hpc collect --workdir /scratch/mvr-run
@@ -201,8 +171,8 @@ manifest = {
     "omics": ["rna", "atac"],
     "processed_path": "data/processed.h5mu",
     "metadata_keys": {
-        "batch": "batch",
-        "cell_type": "cell_type",
+        "batch_key": "batch",
+        "cell_type_key": "cell_type",
     },
 }
 with open(dataset_dir / "dataset.yaml", "w") as f:
@@ -217,7 +187,7 @@ uv run multiverse data register --slug pbmc_rna_atac
 
 ### 2. Read a Verified Embedding Back into Jupyter
 
-Every promoted attempt bundle lives at `<output>/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/` and contains an HDF5 dataset `latent` aligned to `.obs`:
+Copy the promoted bundle path from the CLI output or the GUI **Results** view. `embeddings.h5` contains a `latent` dataset with one row per observation of the input MuData.
 
 ```python
 from pathlib import Path
@@ -225,13 +195,15 @@ import h5py
 import mudata as md
 import scanpy as sc
 
-bundle_dir = Path("store/artifacts/run_output/store/artifacts/<job-folder>/attempt-<id>")
+bundle_dir = Path("/path/to/promoted/bundle")
 
 with h5py.File(bundle_dir / "embeddings.h5", "r") as f:
     latent = f["latent"][:]
 
 mdata = md.read_h5mu("store/datasets/pbmc_rna_atac/data/processed.h5mu")
 adata = mdata["rna"].copy()
+assert adata.obs_names.equals(mdata.obs_names)
+adata.obs[["batch", "cell_type"]] = mdata.obs[["batch", "cell_type"]]
 adata.obsm["X_multiverse_pca"] = latent
 
 sc.pp.neighbors(adata, use_rep="X_multiverse_pca")

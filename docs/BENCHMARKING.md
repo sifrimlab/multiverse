@@ -108,7 +108,7 @@ Model runs produce latent embeddings (`embeddings.h5`); **evaluation** scores al
 ### Per-Attempt Immutable Bundle
 
 ```text
-<output-dir>/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/
+<output-dir>/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/
   artifact_manifest.json      # run IDs, digests, noun grades, runtime isolation & hardware facts
   artifact_manifest.sha256    # sidecar SHA-256 over artifact_manifest.json
   job_spec.json               # exact host-path-free spec & HKDF seed table read by container

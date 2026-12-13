@@ -9,37 +9,19 @@ Multiverse sits between two Jupyter notebook sessions: the one where you curate 
 ## How Biology and MLOps Meet in Multiverse
 
 ```mermaid
-flowchart LR
-    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
-    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
-    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
-    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+flowchart TD
+    accTitle: From prepared data to benchmark results
+    accDescr: Prepared data and a benchmark recipe feed one of three execution paths. Each successful path produces an embedding bundle for notebook analysis and cohort scoring.
 
-    subgraph BIO["Bioinformatician's View"]
-        direction TB
-        B1["Curated AnnData / MuData<br/>+ batch & cell_type keys"]:::bio
-        B2["Benchmark Recipe<br/>Models × Params × Replicates"]:::bio
-        B3["embeddings.h5 + scIB Report<br/>+ LaTeX Tables & UMAPs"]:::bio
-    end
-
-    subgraph ENG["MLOps & HPC Platform Under the Hood"]
-        direction TB
-        E1[("Hash-Chained Catalog<br/>catalog/events.jsonl + SHA-256")]:::truth
-        E2["Application Layer & Kernel<br/>SPEC-01 IDs · HKDF Seeds · Broker"]:::control
-        E3["Docker Daemon<br/>(Workstation)"]:::docker
-        E4["Apptainer SIF<br/>(Local or Frozen Slurm)"]:::hpc
-        E5[("Verified Bundle + Dual Digest<br/>+ Containerized Evaluator")]:::truth
-    end
-
-    B1 -->|data register| E1
-    E1 --> B2
-    B2 -->|manifest v2| E2
-    E2 --> E3
-    E2 --> E4
-    E3 --> E5
-    E4 --> E5
-    E5 -->|eval & report| B3
+    INPUT["Prepared dataset + benchmark recipe"] --> TARGET{"Where will the model run?"}
+    TARGET --> D["Docker<br/>Workstation"]
+    TARGET --> A["Apptainer<br/>Single Linux host"]
+    TARGET --> S["Apptainer<br/>Slurm allocation"]
+    D --> BUNDLE["Validated embedding bundle"]
+    A --> BUNDLE
+    S --> BUNDLE
+    BUNDLE --> NOTEBOOK["Explore embeddings in a notebook"]
+    BUNDLE --> REPORT["Score the cohort with scIB"]
 ```
 
 ---
@@ -71,7 +53,7 @@ You deploy, maintain, or extend the platform on workstations or multi-tenant HPC
 | Biological Term | MLOps / Systems Equivalent in Multiverse |
 |---|---|
 | `AnnData` (`.h5ad`) / `MuData` (`.h5mu`) | Structured HDF5 feature matrices (`rna`, `atac`, `adt`) with per-observation metadata table (`.obs`). |
-| `.obs[batch_key]` & `.obs[cell_type_key]` | Technical nuisance covariate (to mix) and ground-truth class label (to conserve); never mounted into model containers under Contract v2, used only by the evaluation container. |
+| `.obs[batch_key]` & `.obs[cell_type_key]` | Technical covariate and biological annotation used to select and score `scIB` metrics. Prepared input data may also contain these columns. The container contract excludes separate held-out evaluation references. |
 | Integration Model (`MultiVI`, `MOFA`, `Cobolt`, ...) | Stateless OCI / SIF container reading `/input/eval/data.h5mu` + `/run/job_spec.json` and writing `/output/embeddings.h5` (`latent` shape `n_obs × d`). |
 | `scIB` Benchmark | Containerized post-hoc evaluator (`multiverse-evaluate` Docker image or Apptainer SIF) scoring all cohort embeddings per dataset without mutating promoted bundles. |
 | Methods Section / Supplementary File | `run_manifest.yaml` (v2) + deterministic bundle export (`multiverse bundle export`) + `multiverse verify` audit + `multiverse report --latex`. |
@@ -81,6 +63,14 @@ You deploy, maintain, or extend the platform on workstations or multi-tenant HPC
 ## Quick Start
 
 **Prerequisites:** Python 3.11+ and [`uv`](https://docs.astral.sh/uv/), plus **either** Docker (workstation) **or** Apptainer/Singularity (Linux server or Slurm HPC cluster).
+
+From the repository root, set a common state root for Make and direct CLI commands.
+
+```bash
+export MULTIVERSE_STATE_DIR="$PWD"
+```
+
+Before running a benchmark, register your dataset and save the [PCA tutorial manifest](GETTING_STARTED.md#step-4-configure-the-benchmark-recipe) as `pca-benchmark.yaml`.
 
 ### Workstation (Docker)
 
@@ -97,15 +87,15 @@ make gui                # launch Streamlit GUI on http://localhost:28501
 ```bash
 make bootstrap-apptainer
 make setup              # optional: install GUI and host-fallback evaluation extras
-make build-sif slug=pca # build SIF from Singularity.def (or use `multiverse model build-sif --from-digest ...`)
+make build-sif slug=pca  # build SIF from Singularity.def (or use `multiverse model build-sif --from-digest ...`)
 
 # Run locally under Apptainer:
 uv run multiverse run --backend apptainer --accept-degraded \
-  --manifest run_manifest.yaml --output store/artifacts/run_output
+  --manifest pca-benchmark.yaml --output store/artifacts/run_output
 
-# Or freeze and submit across a Slurm cluster:
-uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
-  --scheduler slurm --partition batch --account <project> --accept-degraded
+# Or submit to Slurm. Replace batch and my_project with your site values.
+uv run multiverse hpc submit pca-benchmark.yaml --workdir /scratch/mvr-run \
+  --scheduler slurm --partition batch --account my_project --accept-degraded
 uv run multiverse hpc collect --workdir /scratch/mvr-run
 ```
 
@@ -126,6 +116,7 @@ uv run multiverse hpc collect --workdir /scratch/mvr-run
 | **Reference** | [Model Container Contract](MODEL_CONTAINER_CONTRACT.md) | Ops | Contract v2 filesystem paths, `job_spec.json` HKDF seeds, and `multiverse.worker` SDK. |
 | **Reference** | [Model Containers](MODEL_CONTAINERS.md) | Ops / Bio | Dual-runtime container concepts, OCI-to-SIF provenance, and built-in model images. |
 | **Reference** | [Model Registration](MODEL_REGISTRATION.md) | Ops | `model.yaml` schema, `apptainer` block, JSON hyperparameter schemas, and SIF builds. |
+| **Reference** | [End-to-End Workflow](reference/WORKFLOW.md) | All | Visual guide from catalog registration to a scored launch cohort. |
 | **Reference** | [Models Glossary](reference/MODELS_GLOSSARY.md) | Bio | Scientific assumptions and hyperparameters of the 7 built-in model packages. |
 | **Reference** | [Evaluation Metrics](reference/EVALUATION_METRICS.md) | Bio | `scIB` bio-conservation & batch-correction families and `MetricPlan` eligibility rules. |
 | **Explanation** | [Architecture](ARCHITECTURE.md) | Ops | Layered architecture, append-only state truths, `LocalApptainerEngine`, and frozen HPC seam. |

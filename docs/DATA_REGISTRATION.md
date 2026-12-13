@@ -8,21 +8,21 @@ For notebook-side formatting of `AnnData` and `MuData` files, see [Data Preparat
 
 ## What Registration & Fingerprinting Do
 
-Registering a dataset appends a hash-chained `dataset_registered` event to `<state_root>/catalog/events.jsonl`. Whenever the processed `.h5mu` / `.h5ad` file is present, Multiverse also computes its **SPEC-01 SHA-256 `content_digest`** and cell count (`n_obs`), appending a `dataset_fingerprinted` event automatically—making the dataset **Grade 6 (strict-acceptable)** immediately for both Docker and HPC Apptainer runs.
+Registration writes a `dataset_registered` event to `catalog/events.jsonl`. Fingerprinting records the processed file’s SHA-256 `content_digest` and observation count in a `dataset_fingerprinted` event. This gives the dataset Grade 6 identity for any execution target.
 
 ```mermaid
-flowchart LR
-    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
-    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
-    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
-    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
+flowchart TD
+    accTitle: Register and fingerprint a dataset
+    accDescr: Register a dataset manifest. A prepared dataset can be fingerprinted during registration. A raw-file CLI workflow preprocesses the files and then fingerprints the processed output.
 
-    DY["dataset.yaml<br/>raw_files or processed_path"]:::bio --> REG["multiverse data register"]:::control
-    REG -->|if raw_files| PREP["multiverse data preprocess<br/>-> data/processed.h5mu"]:::control
-    PREP --> FP["SHA-256 Content Fingerprint<br/>+ n_obs + .obs key check"]:::gate
-    REG -->|if processed_path| FP
-    FP --> CAT[("catalog/events.jsonl<br/>Grade 6 Dataset Identity")]:::truth
+    REG["Register dataset.yaml"] -->|processed_path| AUTO["Fingerprint during registration"]
+    REG -->|raw_files| PREP["Preprocess to data/processed.h5mu"]
+    PREP --> FP["CLI: multiverse catalog fingerprint"]
+    AUTO --> CAT["Catalog records digest and observation count"]
+    FP --> CAT
 ```
+
+The GUI fingerprints after preprocessing. The CLI uses `multiverse catalog fingerprint` as a separate step for raw-file datasets.
 
 ---
 
@@ -36,8 +36,8 @@ A `dataset.yaml` manifest declares **exactly one** of `raw_files` or `processed_
    omics: ["rna", "atac"]
    processed_path: "data/processed.h5mu"
    metadata_keys:
-     batch: "batch"
-     cell_type: "cell_type"
+     batch_key: "batch"
+     cell_type_key: "cell_type"
    ```
    Ready and SHA-256 fingerprinted in a single step.
 
@@ -48,8 +48,8 @@ A `dataset.yaml` manifest declares **exactly one** of `raw_files` or `processed_
    raw_files:
      rna: "data/rna.h5ad"
    metadata_keys:
-     batch: "batch"
-     cell_type: "cell_type"
+     batch_key: "batch"
+     cell_type_key: "cell_type"
    ```
    Follow registration with `uv run multiverse data preprocess --slug hello_pbmc` (or click **Preprocess** in the GUI **Catalog** view).
 
@@ -108,8 +108,8 @@ uv run multiverse catalog list
 | `omics` | Yes | Canonical lowercase modalities present in the dataset. | `["rna", "atac"]` |
 | `processed_path` | Conditional | Path (relative to `dataset.yaml`) to an already-prepared `.h5mu` / `.h5ad`. Omit `raw_files`. | `"data/processed.h5mu"` |
 | `raw_files` | Conditional | Mapping of modality slug to raw `.h5ad` path (relative to `dataset.yaml`). Omit `processed_path`. | `rna: "data/rna.h5ad"` |
-| `metadata_keys.batch` | Recommended | `.obs` column identifying technical batch / donor (`>= 2` groups for batch-correction metrics). | `"donor_id"` |
-| `metadata_keys.cell_type` | Optional | `.obs` column identifying biological cell labels (`>= 2` groups for bio-conservation metrics). | `"cell_type"` |
+| `metadata_keys.batch_key` | Recommended | `.obs` column identifying technical batch / donor (`>= 2` groups for batch-correction metrics). | `"donor_id"` |
+| `metadata_keys.cell_type_key` | Optional | `.obs` column identifying biological cell labels (`>= 2` groups for bio-conservation metrics). | `"cell_type"` |
 
 ---
 
@@ -117,6 +117,8 @@ uv run multiverse catalog list
 
 ```mermaid
 flowchart TD
+    accTitle: Metadata required for scIB metric families
+    accDescr: Cell-type labels enable bio-conservation metrics when they have at least two groups. Batch correction also requires at least two batch groups.
     classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
     classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
     classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
