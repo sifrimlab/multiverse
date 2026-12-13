@@ -38,6 +38,7 @@ nav:
       - Developer Guide: DEVELOPER_GUIDE.md
 
   - Reference:
+      - End-to-End Workflow: reference/WORKFLOW.md
       - Model Contract (alias): MODEL_CONTRACT.md
       - Models Glossary: reference/MODELS_GLOSSARY.md
       - Evaluation Metrics: reference/EVALUATION_METRICS.md

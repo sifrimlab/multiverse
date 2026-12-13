@@ -1,129 +1,177 @@
 # Run Manifest Reference
 
-The run manifest is the recipe for a benchmark. It is a YAML document at the repository root (conventionally `run_manifest.yaml`) that the GUI writes from the **Configure** tab and that mvd consumes in the **Run** tab or via the CLI:
+The **run manifest** (`run_manifest.yaml`) is the declarative recipe for a Multiverse benchmark. Generated visually from the GUI **Configure** view or authored in YAML (`uv run multiverse manifest template --task embedding`), it is the single human-readable specification needed to reproduce an experiment across **Docker**, **local Apptainer**, or **Slurm + Apptainer**.
 
-```bash
-multiverse run --manifest run_manifest.yaml --output ./results
-```
+---
 
-A manifest is the single artifact a reader needs in order to reproduce a benchmark. It travels alongside each artifact directory as `run_manifest.yaml` and should be included with publication supplementary materials.
+## Manifest v2 (`schema_version: 2`)
 
-## Top-Level Structure
+As of `0.3.0`, Multiverse unifies workstation, HPC, sweep, and catalog-free `--simple` execution under **Manifest v2** (`multiverse.app.manifest.ManifestV2`), aligned with `SPEC-01` canonical identity:
 
 ```yaml
-globals:
-  experiment_name: <slug>
-  backend: docker              # or slurm
-  random_seed: 42
-  run_user_params: true
-  run_gridsearch: false
-  metrics:                  # optional
-    bio_conservation: [ari, nmi, silhouette_label]
-    batch_correction: [silhouette_batch, ilisi, kbet]
+schema_version: 2
+experiment: pbmc-multiome-benchmark
+global_seed: 42                     # feeds HKDF-SHA256 per-job seed derivation (SPEC-01)
+backend: docker                     # optional: docker (default) | apptainer | slurm (via `multiverse hpc`)
+skip_completed: false               # optional: resume over completed SPEC-01 job IDs
+accept_degraded: false              # optional: allow SIFs/images without OCI registry digests
+
+metrics:                            # optional scIB metric selection
+  bio_conservation: [ari, nmi, silhouette_label]
+  batch_correction: [silhouette_batch, ilisi, kbet]
+
 jobs:
-  - dataset_slug: <slug>
-    model_name: <DisplayName>
-    model_params:
-      <hyperparameter>: <value>
-```
-
-## `globals` Fields
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `experiment_name` | string (alphanum + `-`) | yes | Used as the run grouping label and, when projection sync is enabled, the MLflow experiment name. |
-| `backend` | `docker` or `slurm` | no | Execution backend. Defaults to Docker; overridden by CLI `--backend`. Slurm resolves registered SIF paths and skips Docker image probes. |
-| `accept_degraded` | boolean | no | Slurm image-provenance opt-in. Set `true` only for a SIF without a recorded OCI source digest. Defaults to `false`. |
-| `slurm` | object | for Slurm deployments | Default scheduling fields such as `partition`, `account`, `qos`, `time_minutes`, `mem_gb`, `cpus_per_task`, and `gpus`; jobs may override them. |
-| `random_seed` | integer | yes | Propagated into every `job_spec.json`. Containers must apply this seed before any stochastic call. |
-| `run_user_params` | boolean | yes | When `true`, the runner uses the parameters in each `jobs[].model_params` block. When `false`, the runner uses each model's registered defaults. |
-| `run_gridsearch` | boolean | yes | When `true`, each job becomes an Optuna study with the parameter distributions defined in the model's hyperparameter schema. |
-| `skip_completed` | boolean | no | Opt-in resume (default `false`). When `true`, a job is skipped if its canonical logical run already reached `ARTIFACT_SUCCESS` in the mvd state for the chosen output directory. Overridden by the CLI `--skip-completed` flag or by an explicit GUI checkbox change; an untouched GUI checkbox honors this manifest value. The legacy `runs` table is never consulted. See [Runner & Orchestration -> Resuming Completed Work](RUNNER.md#resuming-completed-work-skip_completed). |
-| `metrics.bio_conservation` | list[string] | no | Limits which bio-conservation metrics are computed; default is all metrics whose preconditions are satisfied. |
-| `metrics.batch_correction` | list[string] | no | Same, for batch-correction metrics. |
-
-## `jobs` Fields
-
-Each list entry is one dataset × model run.
-
-| Field | Type | Required | Description |
-|---|---|---|---|
-| `dataset_slug` | string | yes | Slug of a dataset registered in the `datasets` table. |
-| `model_name` | string | yes | Display name of a registered model (`PCA`, `MOFA`, `MOFA-Cpu`, `MultiVI`, `Mowgli`, `Cobolt`, `TotalVI`). |
-| `model_params` | object | no when `run_user_params: false` | Key-value parameter map validated against the model's JSON schema. |
-| `gpu` | boolean | no | Request GPU access for this job. GPU is **opt-in** and defaults to `false`; it is honored only when a GPU is actually available on the host (otherwise the container runs on CPU). |
-| `mem_limit` | string | no | Docker memory limit for this job (e.g. `"32g"`). Defaults to the model's `resources.memory_limit`. |
-| `preprocessing` | object | no | Per-run preprocessing overrides (`n_top_genes`, `normalization_target_sum`, `log_normalization`, `scale`). Written into the container's `job_spec.json` and merged over the model's built-in defaults; omitted fields fall back to those defaults. |
-
-When `run_gridsearch: true`, `model_params` values may be search-space specifications (e.g. `{distribution: loguniform, low: 1e-4, high: 1e-1}`) rather than concrete scalars. The Configure tab renders the correct controls based on the schema.
-
-> **GPU access (issue #30):** GPU is never requested implicitly. A job must set `gpu: true` (or the model's `resources.gpu` default, surfaced via the GUI "Enable GPU" toggle) to receive a Docker `device_requests` / Apptainer `--nv` allocation, and only when a GPU is present. Simple-mode manifests use `model.gpu` on each job instead.
-
-## Validation
-
-The runner parses the manifest into a `ParsedManifest` dataclass with an explicit error list. Validation runs before any container starts and surfaces:
-
-- unknown dataset slugs;
-- unknown or version-mismatched model names;
-- omics not supported by the requested model;
-- missing `batch_key` / `cell_type_key` when the requested metrics need them;
-- `model_params` values that fail the hyperparameter schema.
-
-Errors are reported in aggregate so a malformed manifest is reported once, not job-by-job.
-
-## Example
-
-```yaml
-globals:
-  experiment_name: pbmc-baselines
-  random_seed: 42
-  run_user_params: true
-  run_gridsearch: false
-jobs:
-  - dataset_slug: pbmc10k
-    model_name: PCA
-    model_params:
+  # 1. Multi-replicate baseline (enables mean ± SD & permutation tests in `multiverse report`)
+  - dataset: pbmc10k
+    model: pca
+    replicates: 3
+    params:
       n_components: 20
-      device: cpu
-      umap_random_state: 42
-      umap_color_type: cell_type
-  - dataset_slug: pbmc10k
-    model_name: Cobolt
+
+  # 2. GPU deep-learning model with canonical decimal string & optional weight asset
+  - dataset: pbmc10k
+    model: cobolt
+    replicates: 3
     gpu: true
     mem_limit: "32g"
     preprocessing:
       n_top_genes: 2000
       log_normalization: true
-    model_params:
+    params:
       device: cuda:0
       latent_dimensions: 10
-      learning_rate: 0.001
+      learning_rate: "0.001"        # non-integer numerics MUST be quoted strings (SPEC-01 §2.5)
       num_epochs: 50
-      umap_random_state: 42
-      umap_color_type: cell_type
-      random_state: 42
+    # assets:                       # mounted read-only at /input/assets/<name>
+    #   pretrained:
+    #     path: /shared/weights/cobolt.pt
+    #     digest: "sha256:0123456789abcdef..."
+
+  # 3. Optuna hyperparameter sweep (each trial gets its own SPEC-01 job_id & seed table)
+  - dataset: pbmc10k
+    model: multivi
+    gpu: true
+    sweep:
+      metric: model_metrics.elbo
+      direction: minimize
+      n_trials: 20
+      space:
+        learning_rate: {type: loguniform, low: "0.0001", high: "0.01"}
+        latent_dimensions: {type: int, low: 10, high: 40}
 ```
 
-For Docker-free execution, add this globals block and ensure each registered
-model has a built `sif_path`:
+> **Why must decimal numbers be quoted strings (`"0.001"`)?** Standard YAML parsers eagerly convert unquoted floats into IEEE-754 binary doubles, which can format differently across languages and break cryptographic job-ID agreement. Authoring non-integer numerics as strings (`SPEC-01 §2.5`) keeps job identity 100% exact end-to-end; containers still receive standard numeric values in `/run/job_spec.json`.
 
-```yaml
-globals:
-  backend: slurm
-  accept_degraded: true  # only for locally built/unverified SIFs
-  slurm:
-    partition: cpu
-    time_minutes: 120
-    mem_gb: 32
-    cpus_per_task: 8
-    gpus: 0
+---
+
+## Top-Level Fields (`ManifestV2`)
+
+Manifest v2 sets `extra="forbid"` so typos fail fast before any container starts, reporting all validation problems in aggregate with stable error codes.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `schema_version` | `2` | yes | Selects the canonical v2 schema. |
+| `experiment` | string (`^[A-Za-z0-9][A-Za-z0-9_.-]*$`) | yes | Experiment identifier used in bundle paths and MLflow experiment names. |
+| `global_seed` | integer (`0` to $2^{53}-1$) | no (`42`) | Master seed feeding `SPEC-01` HKDF-SHA256 seed derivation for every job and replicate. |
+| `backend` | `"docker"` \| `"apptainer"` \| `"slurm"` | no (`"docker"`) | Target execution backend. Overridden by CLI `--backend` or the GUI **Runtime** toggle. (`"slurm"` manifests run via `multiverse hpc submit`.) |
+| `skip_completed` | boolean | no (`false`) | Skip jobs whose canonical SPEC-01 `job_id` already has a non-hidden `ARTIFACT_SUCCESS` bundle. |
+| `accept_degraded` | boolean | no | Opt into running images/SIFs without a verified OCI registry digest (`built_from`). |
+| `metrics` | `{bio_conservation: [...], batch_correction: [...]}` | no | Optional `scIB` metric filter. |
+| `slurm` | object | no | Default Slurm directives (`partition`, `account`, `qos`, `clusters`, `time_minutes`, `mem_gb`, `cpus_per_task`, `gpus`, `extra_directives`), overridable per job. |
+| `jobs` | non-empty list of `Job` | yes | Benchmark job cells (see below). |
+
+---
+
+## `jobs[]` Fields
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `dataset` | catalog slug (`str`) **or** inline object | yes | Dataset slug from `multiverse catalog list`, or `{slug, path, n_obs, batch_key, cell_type_key, content_digest}` for `--simple` mode. |
+| `model` | catalog slug (`str`) **or** inline object | yes | Model slug (`pca`, `mofa`, `mofa-cpu`, `multivi`, `mowgli`, `cobolt`, `totalvi`), or `{slug, image, version, image_digest, sif_path, contract_version}`. |
+| `name` | string | no | Optional job label (used as output folder name under `--simple`). |
+| `params` | object | no (`{}`) | Model hyperparameters validated against `hyperparameters.schema.json`. Integers as JSON numbers; decimals as quoted strings (`"0.001"`). Unspecified fields inherit schema defaults at runtime. |
+| `replicates` | integer (`>= 1`) | no (`1`) | Expands into `N` jobs with `replicate_index` $0 \dots N-1$, each receiving distinct HKDF seeds so `multiverse report` can compute `mean ± SD` and permutation p-values. |
+| `assets` | `{name: {path, digest}}` | no (`{}`) | Content-addressed pretrained weights/files verified against `sha256:<64-hex>` and mounted read-only at `/input/assets/<name>`. |
+| `sweep` | `{metric, direction, n_trials, storage?, space}` | no | Turns the job into an Optuna study; every trial executes as an identified job. |
+| `gpu` | boolean | no (`false`) | Opt-in GPU request (Docker `device_requests`, Apptainer `--nv`, Slurm `--gpus`). Never requested implicitly. |
+| `mem_limit` | string (e.g. `"32g"`) | no | Broker memory reservation and Docker/cgroup limit (falls back to `model.yaml:resources.memory_limit`). |
+| `preprocessing` | object | no | Per-job preprocessing overrides (`n_top_genes`, `normalization_target_sum`, `log_normalization`, `scale`). |
+| `validators` | `"basic"` \| `"strict"` \| `"developer"` | no | Output artifact validation tier. |
+| `slurm` | object | no | Per-job Slurm resource overrides merged over top-level `slurm:` and `hpc submit` CLI flags. |
+
+---
+
+## Backend-Specific Recipes
+
+=== "Local Apptainer (Single Host, No Docker)"
+
+    ```yaml
+    schema_version: 2
+    experiment: pbmc-local-apptainer
+    global_seed: 42
+    backend: apptainer
+    accept_degraded: true   # omit when SIF was pulled via --from-digest
+
+    jobs:
+      - dataset: pbmc10k
+        model: pca
+        replicates: 3
+        params:
+          n_components: 30
+    ```
+
+=== "HPC Cluster (Slurm + Apptainer via `multiverse hpc submit`)"
+
+    ```yaml
+    schema_version: 2
+    experiment: pbmc-hpc-benchmark
+    global_seed: 42
+    accept_degraded: false  # strict OCI-derived SIFs by default on HPC
+    slurm:
+      partition: batch
+      account: my_lab_project
+      clusters: wice        # optional: multi-cluster Slurm site
+      time_minutes: 120
+      mem_gb: 32
+      cpus_per_task: 8
+
+    jobs:
+      - dataset: pbmc10k
+        model: mofa-cpu
+        replicates: 3
+        params:
+          n_factors: 20
+
+      - dataset: pbmc10k
+        model: multivi
+        replicates: 3
+        gpu: true
+        slurm:
+          partition: gpu
+          gpus: 1
+          mem_gb: 64
+          time_minutes: 240
+        params:
+          latent_dimensions: 20
+          learning_rate: "0.001"
+          max_epochs: 400
+    ```
+
+---
+
+## Inspecting Plans & Converting Legacy v1 Manifests
+
+Existing v1 manifests (`globals:` + `jobs[].dataset_slug` / `model_name` / `model_params`, as well as legacy simple-mode manifests) continue to work with `multiverse run` and `multiverse hpc submit`: they are converted to v2 in memory with every conversion note printed cleanly.
+
+To upgrade a v1 manifest on disk and preview its expanded job matrix, derived seeds, and reproducibility claim boundary:
+
+```bash
+# Generate a commented starter v2 manifest:
+uv run multiverse manifest template --task embedding > run_manifest.v2.yaml
+
+# Convert an existing v1 manifest to v2 on disk:
+uv run multiverse manifest convert run_manifest.yaml --output run_manifest.v2.yaml
+
+# Dry-run plan inspection (job IDs, HKDF seeds, noun grades 1-6, claim boundary):
+uv run multiverse manifest plan run_manifest.v2.yaml --backend apptainer
 ```
-
-## Lifecycle
-
-1. The GUI Configure tab writes `run_manifest.yaml`.
-2. The Run tab (or the CLI) reads it and validates it.
-3. The orchestrator launches jobs and copies the manifest verbatim into each run's artifact directory as `run_manifest.yaml`.
-4. The same content is logged as an MLflow artifact attached to the parent run.
-
-Because each run carries the manifest, the recipe is recoverable from any single artifact directory or MLflow entry — the database is not the only source.

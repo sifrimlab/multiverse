@@ -1,91 +1,132 @@
-# Observability
+# Observability (MLflow & Optuna)
 
-multiverse ships two observability services as part of `docker-compose.yml`: an MLflow tracking server and an Optuna Dashboard. They are launched by `make services-up` and stopped by `make services-down`. The Streamlit **Analysis** tab embeds both, but each is also a fully featured standalone web UI.
+Multiverse treats **MLflow** and **Optuna Dashboard** as rich interactive **projections** over your experiments—never as single points of failure. Every run writes self-contained local artifacts (`artifact_manifest.json`, `metrics.json`, `metrics.jsonl`) first, reaching `ARTIFACT_SUCCESS` even if tracking servers are offline or compute nodes are air-gapped.
 
-This page documents what gets logged where, how the components are wired, and how to verify connectivity. It is written for platform operators; researchers can usually rely on the embedded views without thinking about the plumbing.
+As of `0.3.0`, both observability services run across **three deployment modes** so Docker workstations and Docker-free Apptainer HPC clusters have full feature parity:
 
-## Service Map
+1. **Docker Compose / Docker Containers** (`docker-env/mlflow.Dockerfile`, `docker-env/optuna.Dockerfile`)
+2. **Apptainer `.sif` Containers** (`docker-env/mlflow.def`, `docker-env/optuna.def` — managed right from the GUI sidebar!)
+3. **Host-Native Foreground Processes or Serverless SQLite Sync** (`make mlflow-host`, `make optuna-host`, `multiverse maintain mlflow-sync`)
 
-| Service | URL | Container | Backing store | Purpose |
-|---|---|---|---|---|
-| MLflow | `http://localhost:25000` | `mvr-mlflow` | `store/mlflow.db` (SQLite) + `store/artifacts/` | Cross-run parameter and metric comparison, artifact browser. |
-| Optuna Dashboard | `http://localhost:28080` | `mvr-optuna` | `store/optuna.db` (SQLite) | Sweep visualization, parameter importance, pruning history. |
-| Streamlit (optional, profile `gui`) | `http://localhost:28501` | `mvr-streamlit` | host bind-mount + Docker socket | Runs the GUI inside a container for shared lab installs. |
+---
 
-Host ports default to the high range in the repo-root `.env` file (`25000`, `28080`, `28501`) so they are less likely to clash with other users on a shared machine. Override `MLFLOW_PORT`, `OPTUNA_PORT`, `STREAMLIT_PORT`, or `MLFLOW_TRACKING_URI` in `.env` or your shell. All three services bind-mount `./store` to `/data`, so they read and write the same SQLite databases as the host orchestrator.
+## Multi-Runtime Observability Architecture
 
-## MLflow Run Model
+```mermaid
+flowchart LR
+    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
+    classDef proj fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,stroke-dasharray: 5 3,color:#111827
+    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
 
-Each containerized model execution corresponds to **one MLflow run**, opened by the host orchestrator *before* the container launches and closed *after* it exits. The run captures four kinds of data:
+    subgraph RUN["Model & Sweep Execution"]
+        direction TB
+        CONT["Model Container<br/>EpochLogger -> metrics.jsonl<br/>+ metrics.json"]:::control
+        BUND[("Immutable Bundle<br/>store/artifacts/.../attempt-{id}/")]:::truth
+        SWP["SweepService / hpc submit<br/>Optuna Study Driver"]:::control
+        CONT --> BUND
+    end
 
-1. **Hyperparameters and tags** — logged at run start by `multiverse.tracking.start_parent_mlflow_run()`, so they are visible in MLflow before training begins.
-2. **System metrics** — CPU, GPU, and RAM utilization sampled by MLflow's built-in monitor while the parent run is open (i.e., the duration of the container).
-3. **Per-epoch metrics** — streamed from inside the container by `multiverse.worker.EpochLogger`. The host injects `MLFLOW_RUN_ID` into the container environment, and `EpochLogger` attaches to that run instead of opening a duplicate. Models without per-epoch hooks (e.g. PCA) skip this step.
-4. **Final scalars and artifacts** — appended by the host after the container exits via `log_successful_run_to_mlflow()`, which sanitises `NaN`/`±Inf`, flattens nested metric dictionaries, and then closes the run with status `FINISHED` or `FAILED`.
+    subgraph STORES["Backing SQLite & Artifact Stores"]
+        direction TB
+        MDB[("MLflow SQLite DB<br/>+ adjacent artifacts/")]:::proj
+        ODB[("Optuna SQLite DB<br/>optuna.db")]:::proj
+    end
 
-Optuna sweeps appear as **child runs** under a parent MLflow run that represents the study, so a sweep's trials remain navigable as a group.
+    subgraph UIS["Three Ways to Serve the UIs (:25000 & :28080)"]
+        direction TB
+        U_D["1. Docker Compose / GUI Docker<br/>mlflow.Dockerfile & optuna.Dockerfile"]:::docker
+        U_A["2. GUI Apptainer Mode (No Docker)<br/>mlflow.def & optuna.def SIFs"]:::hpc
+        U_H["3. Host-Native / Built-in GUI<br/>make mlflow-host · make optuna-host<br/>GUI Analysis View (direct DB read)"]:::proj
+    end
 
-### Network Configuration
+    CONT -.->|live HTTP stream when reachable| MDB
+    BUND -->|Results 'Sync to MLflow' or<br/>maintain mlflow-sync| MDB
+    SWP --> ODB
 
-The Docker runner forwards `MLFLOW_TRACKING_URI` and `MLFLOW_EXPERIMENT_NAME` into each model container. On Linux, `localhost` / `127.0.0.1` URIs are rewritten to `host.docker.internal` and the container is started with `--add-host=host.docker.internal:host-gateway`, so containers can reach an MLflow server bound on the host loopback.
+    MDB --> U_D
+    MDB --> U_A
+    MDB --> U_H
+    ODB --> U_D
+    ODB --> U_A
+    ODB --> U_H
+```
 
-If the MLflow service is itself running inside Docker (the default after `make services-up`), the URI resolves to `http://mlflow:5000` over the compose network.
+---
 
-If your MLflow server is bound to `127.0.0.1` only on the host, start it with `--host 0.0.0.0` so the gateway can route container traffic.
+## Starting the Services
 
-### Without a server (clusters)
+Default ports use high numbers (`MLFLOW_PORT=25000`, `OPTUNA_PORT=28080`, `STREAMLIT_PORT=28501`, configurable in `.env`) to avoid collisions on shared lab servers.
 
-`multiverse maintain mlflow-sync --bundle <dir>` also works against a SQLite
-store, with no MLflow server: `MLFLOW_TRACKING_URI=sqlite:////path/mlflow.db`.
-New experiments then keep their artifacts in `artifacts/` next to the
-database (MLflow's own default is `./mlruns` in the current directory), or in
-`$MULTIVERSE_MLFLOW_ARTIFACTS` when set. Each synced run carries the
-hyperparameters the container received (schema defaults included), its
-model, version and seed, logged only when they match the bundle's
-`params_hash`. The first sync creates the database, which takes minutes on
-Lustre; later syncs take about 30 s each, mostly MLflow's import.
+=== "1. Docker Workstation (`docker compose`)"
+
+    ```bash
+    make services-up
+    make status                                # inspect running containers & ports
+    curl -sf http://localhost:25000/health     # verify MLflow
+    curl -sf http://localhost:28080/           # verify Optuna Dashboard
+    # Stop when finished:
+    make services-down
+    ```
+
+=== "2. Apptainer SIFs (GUI Sidebar, No Docker)"
+
+    1. Launch the GUI (`make gui`) and set the sidebar **Runtime** switch to **Apptainer**.
+    2. Expand **Services** in the sidebar.
+    3. Click **Build** (once) and **Start** for MLflow UI and Optuna Dashboard. Multiverse builds `mlflow.sif` and `optuna.sif` from `docker-env/mlflow.def` and `docker-env/optuna.def` into `$MULTIVERSE_SIF_DIR` and binds `127.0.0.1:25000` and `127.0.0.1:28080`.
+    4. Even with both UI containers stopped, the GUI's **Analysis** tab reads the underlying SQLite stores directly!
+
+=== "3. Host-Native Foreground Processes (No Containers)"
+
+    ```bash
+    make setup-services
+    # Terminal 1:
+    make mlflow-host
+    # Terminal 2:
+    make optuna-host
+    ```
+
+---
+
+## MLflow Projection & Serverless HPC Sync
+
+### Live Workstation Tracking vs. Air-Gapped / Strict Runs
+
+- **Live streaming (open network)**: On local Docker workstations with an active tracking server, the orchestrator opens a parent MLflow run before launch, forwards `MLFLOW_TRACKING_URI` (rewriting `localhost` to `host.docker.internal` on Linux) and `MLFLOW_RUN_ID`, and `multiverse.worker.EpochLogger` streams per-epoch losses live while always writing a local `/output/metrics.jsonl` sidecar. If MLflow is unreachable—or network isolation (`--network none`) is enforced—`EpochLogger` silently falls back to `metrics.jsonl` and never fails a scientific run.
+- **Post-run & Serverless Cluster Sync (`maintain mlflow-sync`)**: On air-gapped Slurm clusters or after strict network-isolated runs, sync any promoted bundle directly into a SQLite MLflow store **with no MLflow server running**:
+
+```bash
+uv run multiverse maintain mlflow-sync \
+  --bundle <bundle-dir> \
+  --tracking-uri sqlite:////scratch/project/mlflow.db
+```
+
+Key guarantees of `mlflow-sync` (and the GUI **Results → Sync to MLflow** button):
+
+- **Idempotent per attempt**: Synced runs are tagged with `multiverse.physical_attempt_id`, so clicking Sync multiple times updates/reuses the attempt's MLflow run instead of creating duplicates.
+- **Full resolved hyperparameters**: Extracts the model name, version, seed, and full hyperparameter map (including schema defaults) from `job_spec.json` after verifying `params_hash`, so sweep trials are cleanly distinguishable in parallel-coordinates plots.
+- **Clean artifact placement**: Stores MLflow artifacts next to the SQLite database (or in `$MULTIVERSE_MLFLOW_ARTIFACTS`) rather than polluting `./mlruns` inside your git checkout.
+
+---
 
 ## Optuna Study Model
 
-A manifest job with a `sweep:` block (v1: `mode: sweep`) gets one Optuna study, driven by `multiverse/sweep.py`; every trial runs as an identified job (its own job id and seeds). Studies are persisted to `<state root>/optuna.db` unless `sweep.storage` names another Optuna storage URI; set `sweep.storage: sqlite:///store/optuna.db` to show a study in the compose Optuna Dashboard.
+Any Manifest v2 job with a `sweep:` block executes as an Optuna study (`multiverse/sweep.py`) across **both** the local daemon (`multiverse runs submit` / `multiverse run`) and Slurm (`multiverse hpc submit`):
 
-| Concept | Where it lives |
+| Concept | Behavior |
 |---|---|
-| Study name | `<experiment>_<job name>` |
-| Trial parameters | Sampled from `sweep.space` (`int`/`float` with `low`, `high`, optional `log`; `categorical` with `choices`). |
-| Trial metric | `sweep.metric`, a dotted key into the trial bundle's metrics (e.g. `model_metrics.explained`); a missing key prunes the trial. |
-| Pruning | MedianPruner by default; configurable per-job in future releases. |
+| **Default storage** | `<state_root>/kernel/optuna.db` (or `<workdir>` for resumable Slurm sweeps), overridable via `sweep.storage` or GUI **Settings**. |
+| **Trial identity** | Every sampled trial is planned as a first-class `PlannedJob` with its own canonical SPEC-01 `job_id`, HKDF seed table, and immutable bundle. |
+| **Objective metric** | Dotted key into the trial bundle's metrics (e.g. `model_metrics.elbo` or `model_metrics.total_variance`). |
 
-Each trial also logs to MLflow as a child of the study's parent run, so the same numerical comparison is available in either UI.
-
-## Local Sidecars
-
-Even with both services running, each successful run writes two local sidecars to its artifact directory:
-
-| File | Contents |
-|---|---|
-| `metrics.json` | Final scalars and (optionally) a `history` block. |
-| `metrics.jsonl` | One JSON object per epoch (`step`, `timestamp`, metrics) emitted by `EpochLogger`. Survives crashes. |
-
-The artifact tree is therefore self-contained: even if `mlflow.db` is lost, the per-run record is recoverable from disk.
-
-## Verifying the Wiring
-
-```bash
-make services-up
-make status                                # docker compose ps with port bindings
-curl -sf http://localhost:25000/health     # MLflow health endpoint
-curl -sf http://localhost:28080/           # Optuna Dashboard root
-```
-
-Inside a model container, the SDK's `EpochLogger` will log a warning and fall back to JSONL-only mode if `MLFLOW_TRACKING_URI` is unset or unreachable. A run is never *failed* solely because tracking is unavailable.
+---
 
 ## Troubleshooting
 
-| Symptom | Likely cause | What to do |
+| Symptom | Likely Cause | What to Do |
 |---|---|---|
-| `Analysis` tab is blank | Service not running. | `make services-up`; check `make status`. |
-| MLflow has no entry for a successful run | Container could not reach the tracking server. | Confirm `MLFLOW_TRACKING_URI` resolves from inside the container. |
-| Duplicate runs in MLflow | A model container opened its own run instead of attaching to `MLFLOW_RUN_ID`. | Use `EpochLogger` from `multiverse.worker`; do not call `mlflow.start_run()` directly in container code. |
-| Optuna Dashboard empty | No study in `store/optuna.db`. | Run a manifest job with a `sweep:` block and `sweep.storage: sqlite:///store/optuna.db`. |
-| `store/mlflow.db-wal` growing large | Many concurrent writes. | Expected during heavy benchmarking; SQLite checkpoints periodically. |
+| **Open MLflow** disabled in GUI sidebar | MLflow service container/SIF is not started. | Sidebar → **Services**: click **Build** (first time), then **Start**—or inspect runs directly in **Analysis**. |
+| **Analysis** shows no MLflow experiments | Completed bundles have not been projected to the configured store yet. | Open **Results**, select a bundle, and click **Sync to MLflow** (or run `uv run multiverse maintain mlflow-sync`). |
+| Duplicate runs in MLflow from custom model | Custom container called `mlflow.start_run()` directly instead of attaching to `MLFLOW_RUN_ID`. | Use `EpochLogger` from `multiverse.worker`. |
+| First `mlflow-sync` on Lustre/GPFS feels slow | Initial SQLite schema creation + MLflow migration on parallel filesystems takes ~1–2 min. | Normal on first creation; subsequent syncs complete much faster, or place `mlflow.db` on low-latency storage. |

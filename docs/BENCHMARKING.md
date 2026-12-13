@@ -1,162 +1,132 @@
 # Benchmarking
 
-This how-to explains how to run and interpret model benchmarks in Multiverse.
+This guide explains how to design, execute, evaluate, and statistically report multimodal single-cell integration benchmarks in Multiverse—across **Docker workstations** and **Apptainer / Slurm HPC clusters**.
 
-## What Benchmarking Means in multiverse
+---
 
-A benchmark is a comparison of dataset x model runs under a recorded recipe. You choose the biology: dataset, models, metadata keys, parameters, metrics, and seed. Multiverse handles execution, artifact capture, and comparison reports.
+## End-to-End Scientific Data & Metric Lifecycle
+
+Every stage preserves exact `.obs` cell alignment, tracks content SHA-256 digests, and guards against common benchmarking pitfalls (such as single-seed comparisons or fabricated dummy labels):
 
 ```mermaid
 flowchart LR
-    A[Jupyter object] --> B[Catalog view]
-    B --> C[Registered dataset]
-    C --> D[Plan & Run: compatible pairs]
-    D --> E[Parameters + optional sweeps]
-    E --> F[Daemon: container execution]
-    F --> G[Results, Report and MLflow]
-    G --> H[Back to Jupyter]
+    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
+    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+
+    S1["1. Ingest & Fingerprint<br/>dataset.yaml + .h5mu<br/>SHA-256 content_digest + n_obs<br/>batch_key & cell_type_key"]:::bio
+    S2["2. Expand Plan<br/>Dataset × Model × Params<br/>× Replicates (0..N-1)<br/>or Optuna Sweep Trials"]:::control
+    S3["3. Container Embed<br/>Docker or Apptainer SIF<br/>Produces embeddings.h5<br/>'/latent' (n_obs × d)"]:::truth
+    S4{"4. MetricPlan & scIB<br/>Containerized Evaluator<br/>(Docker or evaluation.def SIF)<br/>Honest N/A if key has < 2 groups"}:::gate
+    S5["5. Statistical Report<br/>multiverse report<br/>mean ± SD · Holm Perm Tests<br/>CSV · LaTeX · Back to Jupyter"]:::bio
+
+    S1 --> S2 --> S3 --> S4 --> S5
 ```
 
-## Tutorial: Run a First Benchmark
+---
 
-1. Start the daemon (`uv run multiverse daemon start`) and open the Streamlit GUI.
-2. **Catalog** → **Register a dataset or model** → enter the path to your `dataset.yaml` or choose **dataset from fields**.
-3. **Plan & Run** → **Build a manifest from the catalog**: only omics-compatible pairs are offered.
-4. Select the dataset × model pairs you want to compare.
-5. Adjust hyperparameters in the per-model forms; tick **Sweep** to tune parameters with Optuna.
-6. Enter an experiment name and a global seed; click **Generate manifest**.
-7. Check the dry-run plan and admission preview; click **Submit to daemon**.
-8. **Results** → follow the runs; verify bundles, download outputs and logs.
-9. **Report** → when jobs reach `ARTIFACT_SUCCESS`, click **Evaluate the latest launch** to compute scIB metrics, then review the comparison tables.
-10. **Analysis** → open the embedded MLflow and Optuna dashboards for cross-run analysis.
+## Step-by-Step Benchmark Workflow
 
-## How-To: Choose a Benchmark Design
+### Through the Streamlit GUI (`make gui`)
 
-### One Dataset, Many Models
+1. **Choose Runtime (Sidebar)**: Select **Docker** (workstation) or **Apptainer** (workstation or HPC node), and click **Start <runtime> daemon** (or prepare to submit to **Slurm**).
+2. **Catalog**: Register your `dataset.yaml` (or register from fields), preprocess raw `.h5ad` datasets if needed, and verify that required Docker images or Apptainer `.sif` containers are built.
+3. **Configure**:
+   - Select compatible `dataset × model` cells from the omics matrix.
+   - Set **Replicates** (e.g. `3` or `5` seeds) for statistical comparisons, adjust hyperparameters, or tick **tune** to configure an Optuna hyperparameter sweep.
+   - Set an experiment name and `global_seed`, click **Generate manifest**, and click **Proceed to Run**.
+4. **Run**: Inspect the dry-run plan (SPEC-01 job IDs, seeds, noun grades) and broker RAM/GPU admission waves, then **Submit to daemon**—or in Apptainer mode, select **Run on → Slurm** to freeze and dispatch jobs across the cluster.
+5. **Results**: Follow live progress, inspect automated failure triage or logs (`run.log`, `container.log`, `orchestrator.log`), verify bundle checksums, and optionally click **Sync to MLflow**.
+6. **Report & Analysis**: Once jobs reach `ARTIFACT_SUCCESS` (after **Collect** for Slurm workdirs), open **Report → Evaluate the latest launch** to run containerized `scIB` scoring, view `scIB` plots, and export **CSV** or **LaTeX** comparison tables. Open **Analysis** to explore MLflow runs and Optuna parameter-importance charts.
 
-Use this when asking which integration model best represents one biological dataset.
+### Headless CLI Equivalent
 
-### One Model, Many Datasets
+```bash
+# 1. Execute benchmark (Docker, local Apptainer, or HPC Slurm):
+uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output
+# (or on Slurm: `uv run multiverse hpc submit ...` followed by `uv run multiverse hpc collect ...`)
 
-Use this when asking whether a model is robust across cohorts, tissues, donors, or technologies. Register each dataset separately so each has its own `dataset.yaml`, metadata keys, and preprocessing record.
+# 2. Run containerized scIB cohort evaluation (auto-selects Docker -> Apptainer SIF -> host):
+uv run multiverse eval --backend auto --output store/artifacts/run_output
 
-### Parameter Sweeps
+# 3. Print statistical comparison & Holm-corrected permutation tests, exporting CSV + LaTeX:
+uv run multiverse report --output store/artifacts/run_output --csv scores.csv --latex scores.tex
+```
 
-Set `globals.run_gridsearch: true` in the manifest (or toggle the sweep controls in **Configure**) and the runner delegates each job to Optuna. The GUI reads each model's hyperparameter schema and renders typed sweep controls — you do not need to hand-write a search-space YAML. Trials appear as child runs of the parent MLflow run, and the Optuna Dashboard at `http://localhost:28080` visualizes parameter importance and pruning.
+---
 
-## Reference: Benchmark Artifacts
+## Choosing a Defensible Benchmark Design
 
-Every successful run is promoted to an artifact directory similar to:
+### 1. Multi-Replicate Model Comparison (`replicates: N`)
+
+Deep generative models (`MultiVI`, `TotalVI`, `Cobolt`) and stochastic factor initializations vary across random seeds. Setting `replicates: 3` (or `5`) on each job in `run_manifest.yaml` derives independent HKDF seed tables per replicate (`SPEC-01`) so `multiverse report` can:
+
+- Report **`mean ± SD`** across replicates for every metric.
+- Stamp single-seed runs explicitly with **`"n=1: no uncertainty estimate"`** so single draws are never mistaken for stable rankings.
+- Run **exact unpaired permutation tests** between model pairs with **Holm family-wise error correction**, explicitly separating supported differences from stochastic noise.
+
+### 2. Cross-Dataset Robustness (One Model Family, Many Datasets)
+
+Register each cohort, tissue, or chemistry as its own dataset slug with its own `dataset.yaml` and `content_digest`. `multiverse report` automatically groups tables by dataset digest so scores computed on different underlying cell matrices are never conflated in one table.
+
+### 3. Hyperparameter Sweeps (Optuna)
+
+Add a `sweep:` block in Manifest v2 (or tick **tune** in GUI **Configure**). `SweepService` drives an Optuna study where **every trial is an ordinary identified `PlannedJob`** with its own SPEC-01 `job_id`, HKDF seed table, and immutable bundle—both locally through the daemon and across a Slurm cluster via `multiverse hpc submit`.
+
+---
+
+## Containerized `scIB` Evaluation (`multiverse eval`)
+
+Model runs produce latent embeddings (`embeddings.h5`); **evaluation** scores all ready cohort members per dataset in a single grouped `scIB` pass without ever mutating promoted artifact bundles.
+
+- **Works identically with or without Docker**:
+  - `--backend docker` runs `multiverse-evaluate` (`docker-env/evaluation.Dockerfile`).
+  - `--backend apptainer` runs `multiverse-evaluate.sif`, built automatically on first use from `docker-env/evaluation.def` (containing the full Python `scib-metrics` stack plus conda-forge R and `kBET`) into `$MULTIVERSE_SIF_DIR` or `<state_root>/sif`.
+  - `--backend auto` (default) tries Docker, then Apptainer, then `--backend host` (`multiverse[eval]`).
+- **Idempotent re-scoring**: Members already scored (`done`) for the same bundle path are preserved on re-runs unless `--force` (or *Re-evaluate completed members* in the GUI) is specified.
+
+### Honest Metric Gating (`MetricPlan`)
+
+`multiverse/evaluation/metric_plan.py` inspects `.obs` before invoking `scIB`:
+
+- **Bio-conservation metrics** require a valid `cell_type_key` present in `.obs` with **$\ge 2$ distinct groups**.
+- **Batch-correction metrics** require both a valid `batch_key` ($\ge 2$ distinct groups) **and** a valid `cell_type_key` ($\ge 2$ distinct groups, since per-label batch metrics such as `kBET` and graph connectivity condition on cell labels).
+- Whenever a required key is missing or has only 1 unique value, that metric family is skipped and reported as **`N/A`** with the exact reason—Multiverse never fabricates random placeholder labels.
+
+### Readiness vs. Evaluation Statuses
+
+| Stage | Statuses | Meaning |
+|---|---|---|
+| **Pre-Evaluation Readiness** (`cohort.json`) | `ready`, `running`, `training_failed`, `cancelled`, `not_submitted`, `missing_artifact_dir`, `bad_artifact_manifest`, `no_embeddings`, `missing_dataset`, `unsupported_dataset` | Determines whether a cohort member has a verified bundle and readable dataset ready for the evaluator. |
+| **Post-Evaluation Outcome** (`evaluations/<member_id>.json` & `evaluation_report.json`) | `done`, `pending`, `running`, `obs_mismatch`, `no_embeddings`, `missing_dataset`, `evaluation_failed` (plus projected readiness failures) | Per-member outcome; a failure in one model never aborts scoring the rest of the cohort. |
+
+---
+
+## Reference: Benchmark & Launch Artifacts
+
+### Per-Attempt Immutable Bundle
 
 ```text
-<output-dir>/store/artifacts/<artifact-id>/
-  artifact_manifest.json
-  artifact_manifest.sha256
-  job_spec.json
-  embeddings.h5
-  metrics.json        # optional
-  metrics.jsonl       # optional
-  umap.png            # optional
-  run.log             # model SDK log (multiverse.worker)
-  container.log       # host-captured container stdout/stderr
-  orchestrator.log    # host-side run reasoning
+<output-dir>/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/
+  artifact_manifest.json      # run IDs, digests, noun grades, runtime isolation & hardware facts
+  artifact_manifest.sha256    # sidecar SHA-256 over artifact_manifest.json
+  job_spec.json               # exact host-path-free spec & HKDF seed table read by container
+  embeddings.h5               # HDF5 dataset `/latent` of shape (n_obs, n_dim)
+  metrics.json                # optional model-reported scalars & training history
+  metrics.jsonl               # optional crash-safe per-epoch stream from EpochLogger
+  umap.png                    # optional latent UMAP preview
+  run.log / container.log / orchestrator.log
 ```
 
-| File | Why it matters |
-|---|---|
-| `artifact_manifest.json` | Durable bundle metadata: run IDs, dataset fingerprint, image identity, checksums, and validated artifact entries. |
-| `artifact_manifest.sha256` | Sidecar checksum for the artifact manifest. |
-| `job_spec.json` | The exact per-run instruction passed to the model. |
-| `embeddings.h5` | The latent representation used for evaluation and downstream notebook work. |
-| `metrics.json` | Model-level diagnostics and final metric histories where available. |
-| `metrics.jsonl` | One JSON row per epoch (step, timestamp, metrics) when the model uses `EpochLogger`. Survives crashes. |
-| `umap.png` | Quick visual check of the learned representation. |
-| `run.log` | Model SDK log written inside the container. |
-| `container.log` | Host-captured container stdout/stderr; survives early crashes and OOMs. |
-| `orchestrator.log` | Host-side per-run log: admission, launch, exit classification, promotion outcome, failure reason. |
-| `provenance.json` | Run provenance when present; include it with supplementary materials. |
-
-## Live Training Metrics
-
-Each containerized model run first produces a verified local artifact bundle. MLflow is then used as a projection for comparison and dashboarding. A run can be scientifically successful (`ARTIFACT_SUCCESS`) even if MLflow sync is pending or failed. When sync is available, it captures four kinds of data:
-
-- **Hyperparameters and tags** — logged at run start by the host so they appear in MLflow before training begins.
-- **System metrics** — sampled by MLflow's built-in monitor while the parent run is open, which is exactly the duration the container is alive.
-- **Per-epoch metrics** — streamed from inside the container by `EpochLogger` (see [Adding a Model](ADDING_A_MODEL.md#live-per-epoch-metrics-optional-but-recommended)) when the model exposes them. 
-- **Final scalars and artifacts** — appended by the host after the container exits, then the run is ended with `FINISHED` or `FAILED` status.
-> **Rebuild after editing a model container or `multiverse.worker`.** The SDK is `COPY`'d into each image at build time, so changes only take effect after rebuilding (`docker compose build <model>`).
-
-## Evaluating an Experiment
-
-Training produces per-model embeddings; **evaluation** scores those embeddings against each other with the scIB metric suite. Evaluation is launch-scoped: each time you launch a run, Multiverse records a **cohort** — the full set of dataset × model members for that launch — and evaluation operates on that cohort.
-
-### The Evaluate Experiment section
-
-After launching from the **Run** tab, an **Evaluate Experiment** section appears below **Launch & Monitor**. It is disk-backed (it reloads from the launch cohort on every render, so it survives a browser refresh) and works as follows:
-
-1. **Readiness resolution.** Every cohort member is resolved to a readiness status — whether its training artifact is present and evaluable. The per-member table shows the dataset, model, source, artifact directory, status, and reason.
-2. **Gating.** The **Evaluate experiment** button is enabled once at least one member is `ready`.
-3. **Containerized evaluation.** Clicking the button builds (if needed) and runs the `multiverse-evaluate` image. The container reads a trimmed, ready-members-only config, runs one grouped scIB benchmark per dataset, and writes a structured result for every member.
-4. **Comparison table.** When evaluation finishes, the section renders a launch-level comparison table — one row per member with its evaluation status and scIB metrics — plus the scIB plot per dataset.
-
-Re-running evaluation is idempotent: members already recorded as `done` for the same artifact directory are skipped and their results are preserved. To re-score them, tick **Re-evaluate completed members** in the GUI or pass `--force` to `multiverse eval` (distinct from the image-rebuild force).
-
-> **Rebuild the evaluation image after editing `multiverse/evaluate.py` (or `multiverse.worker`).** The package is `pip install`'d into `multiverse-evaluate` at build time, so source changes only take effect after `make build-evaluate` (or ticking **Force rebuild evaluation image** in the GUI). A stale image surfaces as missing CLI flags (e.g. `unrecognized arguments: --force`) or old output paths.
-
-### Readiness statuses (pre-evaluation gate)
-
-| Status | Meaning |
-|---|---|
-| `ready` | Artifact present and verified; member can be evaluated. |
-| `running` | Training has not reached a terminal state yet. |
-| `training_failed` | Training ended in a failed terminal state. |
-| `cancelled` | The run was cancelled. |
-| `not_submitted` | The member was never submitted in this launch. |
-| `missing_artifact_dir` / `no_embeddings` | Artifact directory or `embeddings.h5` is absent. |
-| `bad_artifact_manifest` | Artifact manifest checksum verification failed. |
-| `missing_dataset` / `unsupported_dataset` | Dataset path is missing or not `.h5ad`/`.h5mu`. |
-
-### Evaluation statuses (per-member outcome)
-
-Each evaluated member gets a structured outcome rather than a silent empty result:
-
-| Status | Meaning |
-|---|---|
-| `pending` | Evaluable, but not yet evaluated. |
-| `running` | Evaluation in progress (also the on-crash state). |
-| `done` | Completed and produced metrics. |
-| `obs_mismatch` | Latent rows do not match dataset observations. |
-| `no_embeddings` | `embeddings.h5` was absent at evaluation time. |
-| `missing_dataset` | Dataset could not be loaded. |
-| `evaluation_failed` | scIB raised or returned unusable output for that member. |
-| `training_failed` / `not_ready` / `bad_manifest` / `unsupported_dataset` | Projected from readiness for members that never reached the evaluator. |
-
-A failure in one member never aborts the others — the cohort is evaluated member by member.
-
-The registered `cell_type_key` (and `batch_key`) flow from the dataset registry through the cohort into the benchmark as scIB's `label_key`/`batch_key`. See [Evaluation Metrics](reference/EVALUATION_METRICS.md) for what each metric measures and when it is skipped.
-
-## Reference: Evaluation Outputs
-
-Evaluation writes only under the launch directory — it never mutates promoted artifact bundles (which would invalidate their checksums):
+### Per-Launch Evaluation Directory
 
 ```text
 <output-dir>/.multiverse/launches/<launch_id>/
-  cohort.json                  # launch membership (all dataset x model members)
-  manifest.yaml                # copy of the launched manifest
-  eval_config.json             # trimmed, ready-members-only config fed to the container
-  evaluation_report.json       # launch-level aggregation (see below)
-  evaluations/
-    <member_id>.json           # one structured result per cohort member
-  plots/
-    dataset_<name>/scib_results.svg
+  cohort.json                         # full launch membership & metadata keys
+  manifest.yaml                       # snapshot of the launched manifest
+  eval_config.json                    # ready-members config mounted into evaluator container
+  evaluations/<member_id>.json        # structured per-member outcome & scIB scores
+  evaluation_report.json              # aggregated cohort table consumed by GUI & `multiverse report`
+  plots/dataset_<slug>/scib_results.svg
 ```
-
-| File | Why it matters |
-|---|---|
-| `cohort.json` | Authoritative launch membership: every member, its source, artifact dir, and resolved `label_key`/`batch_key`. |
-| `evaluations/<member_id>.json` | Per-member outcome: `status`, `reason`, `artifact_dir`, `dataset_path`, `started_at`, `finished_at`, `duration_seconds`, `metrics`, and structured `error` on failure. Enables per-member failure tracking and re-run skipping. |
-| `evaluation_report.json` | Derived launch-level aggregation: launch metadata, `readiness_counts`, `status_counts`, and a flattened per-member table. Rebuilt from the per-member files after each run; it is the source the GUI comparison table reads. |
-| `plots/dataset_<name>/scib_results.svg` | The scIB results plot for each dataset. |
-
-Use the comparison table and `evaluation_report.json` to rank models by the metrics relevant to the manuscript, not by training loss alone. The `launch_id` (`<manifest_prefix>_<backend>_seed<seed>_<timestamp>_<nonce>`) makes each launch's evaluation independently inspectable and archivable.
-

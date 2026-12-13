@@ -10,190 +10,224 @@
   <img src="logo_multiverse.png" alt="Logo" width="400">
 </p>
 
+**Reproducible benchmarking for multimodal single-cell integration — across Docker workstations and Docker-free Apptainer / Slurm HPC clusters — without making bioinformaticians become infrastructure engineers.**
 
-**Reproducible benchmarking for multimodal single-cell integration, without making bioinformaticians become infrastructure engineers.**
+Multiverse is an open-source MLOps platform for biological multimodal integration studies. You bring the scientific objects you already curate in notebooks (`AnnData`, `MuData`, batch covariates, cell-type annotations, and biological questions). Multiverse handles registration, content fingerprinting, container-isolated execution (**Docker** or **Apptainer**), cluster job scheduling (**Slurm**), Optuna hyperparameter sweeps, `scIB` cohort evaluation, MLflow tracking, statistical comparison tables, and reviewer-verifiable provenance bundles.
 
-Multiverse is an MLOps platform for academic biological integration studies. You bring the scientific objects you already use in notebooks: `AnnData`, `MuData`, batch annotations, cell-type labels, and model questions. multiverse handles the repetitive infrastructure around registration, model execution, parameter tracking, artifacts, Optuna sweeps, and MLflow comparison.
+The goal is simple: **run a defensible benchmark on your laptop or your university cluster, and prove every step in your paper.**
 
-The goal is simple: make it easier to run a defensible benchmark and easier to explain exactly what you did in a paper.
+---
 
-## Who This Is For
+## System Overview: The Bridge Between Two Notebooks
 
-Multiverse is designed for researchers who are comfortable with Scanpy, Seurat, MuData, and Jupyter, but do not want every benchmark to become a Docker and orchestration project.
+```mermaid
+flowchart LR
+    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
+    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
 
-You should be able to answer scientific questions such as:
+    subgraph NB1["1. Curate in Jupyter / R"]
+        direction TB
+        A["AnnData (.h5ad) / MuData (.h5mu)<br/>rna · atac · adt"]:::bio
+        B["dataset.yaml<br/>batch_key & cell_type_key"]:::bio
+    end
 
-- Which integration model best preserves my annotated cell populations?
-- Does batch correction remove donor or chemistry effects without erasing biology?
-- Are conclusions stable across random seeds and hyperparameters?
-- Can I attach enough provenance for a reviewer to reproduce my benchmark?
+    subgraph MVR["2. Multiverse Control Plane (CLI & Streamlit GUI)"]
+        direction TB
+        CAT[("Hash-Chained Catalog<br/>catalog/events.jsonl")]:::truth
+        PLAN["Manifest v2 & PlanService<br/>SPEC-01 Job IDs + HKDF Seeds"]:::control
 
-## What multiverse Handles for You
+        subgraph RUNTIMES["Zero-Path Container Execution (Contract v2)"]
+            direction TB
+            RT_D["Workstation Docker<br/>RealDockerEngine"]:::docker
+            RT_A["Local Apptainer (No Docker)<br/>LocalApptainerEngine + SIF"]:::hpc
+            RT_S["HPC Slurm + Apptainer<br/>Frozen Job -> sbatch -> run-local"]:::hpc
+        end
 
-| You focus on | multiverse handles |
+        PROM{"Promotion Saga &<br/>Dual-Digest Check"}:::gate
+        BUN[("Immutable Bundle<br/>embeddings.h5 + manifest.sha256")]:::truth
+        EVAL["Containerized scIB Evaluator<br/>(Docker Image or Apptainer SIF)"]:::gate
+    end
+
+    subgraph NB2["3. Interpret & Publish"]
+        direction TB
+        JUP["Back to Scanpy / Muon<br/>adata.obsm['X_multiverse_*']"]:::bio
+        REP["Statistical Report<br/>mean ± SD · Permutation Tests · LaTeX"]:::bio
+        VER["Reviewer Verification<br/>Bundle Checksums & Claim Boundary"]:::truth
+    end
+
+    A --> CAT
+    B --> CAT
+    CAT --> PLAN
+    PLAN --> RT_D
+    PLAN --> RT_A
+    PLAN --> RT_S
+    RT_D --> PROM
+    RT_A --> PROM
+    RT_S --> PROM
+    PROM --> BUN
+    BUN --> EVAL
+    BUN --> JUP
+    EVAL --> REP
+    BUN --> VER
+```
+
+---
+
+## Built for Two Communities
+
+| If you are a... | What Multiverse gives you |
 |---|---|
-| Biological question and dataset curation | Dataset registration and compatibility checks |
-| Batch and cell-type metadata | Metric eligibility and clear warnings |
-| Model choice and hyperparameters | Safe, parallel execution without hand-running containers |
-| Comparing embeddings and metrics | Results tables, artifacts, MLflow tracking, and Optuna sweeps |
-| Writing a reproducible Methods section | `run_manifest.yaml`, `job_spec.json`, metrics, logs, and provenance artifacts |
+| **Bioinformatician / Computational Biologist** | Keep doing exploratory biology in Scanpy, Seurat, Muon, and Jupyter. Compare PCA, MOFA, MultiVI, TotalVI, Mowgli, Cobolt, or your own wrapped Python script (`multiverse model wrap`) through a guided GUI or a single YAML recipe—on a workstation or a shared Slurm cluster—and receive cell-aligned `embeddings.h5` matrices, `scIB` bio-conservation & batch-correction scores, and publication-ready LaTeX `booktabs` tables. |
+| **MLOps / HPC Platform Engineer** | A clean, layered Python control plane (`multiverse.app`) over an event-sourced kernel (`mvd`): hash-chained catalog (`catalog/events.jsonl`), append-only run journal, rebuildable SQLite query index, single OCI digest source of truth (`ADR 0002`), daemonless `LocalApptainerEngine` with live isolation probing and crash-surviving wrappers, air-gap-safe **frozen Slurm jobs** guaranteeing local-vs-cluster payload equivalence, and containerized evaluation/observability across both Docker and Apptainer. |
+
+### Division of Responsibilities
+
+| You focus on | Multiverse automates |
+|---|---|
+| Biological question and dataset preprocessing | Dataset registration, SHA-256 content fingerprinting, and omics compatibility |
+| Batch covariates and cell-type annotations | Pre-flight label checks and honest `MetricPlan` gating (`N/A` reasons, never fake labels) |
+| Model choice, replicates, and hyperparameter ranges | Isolated Docker or Apptainer execution, HKDF seed derivation, and Optuna sweeps |
+| Comparing embeddings and statistical stability | Containerized `scIB` scoring, Holm-corrected permutation tests, MLflow & Optuna UIs |
+| Writing a defensible Methods section | Immutable bundles, dual-digest SIF provenance, `multiverse report`, and `multiverse verify` |
+
+---
 
 ## How the Workflow Feels
 
-1. Prepare your `AnnData` or `MuData` object in Jupyter.
-2. Save it under `store/datasets/<dataset-slug>/data/`.
-3. Open the Streamlit GUI.
-4. Register the dataset in the Registry tab.
-5. Choose dataset x model pairs in Job Builder.
-6. Set parameters in the Parameters tab.
-7. Launch the run in Run.
-8. Review metrics, embeddings, logs, and artifacts in Results and MLflow.
-9. Bring the selected `embeddings.h5` back into Jupyter for figures and downstream analysis.
+1. **Curate in Jupyter**: Prepare your `AnnData` or `MuData` object and save it under `store/datasets/<slug>/` with a short `dataset.yaml`.
+2. **Select your Runtime**: In the Streamlit GUI sidebar (or CLI `--backend`), choose **Docker** (workstation) or **Apptainer** (workstation or HPC cluster).
+3. **Register & Fingerprint (`Catalog`)**: Register datasets and models into the append-only catalog; build Docker images or Apptainer `.sif` files with one click or command.
+4. **Design the Benchmark (`Configure`)**: Pick compatible `dataset × model` pairs, set replicates, hyperparameters, or Optuna tuning ranges, and generate a `schema_version: 2` `run_manifest.yaml`.
+5. **Execute (`Run`)**: Preview broker memory/GPU admission waves and submit to the local **daemon**—or in Apptainer mode, freeze and submit directly to **Slurm** (`multiverse hpc submit`).
+6. **Inspect & Verify (`Results`)**: Track live states, inspect failure triage and logs, verify cryptographic bundle checksums, and sync attempts to MLflow.
+7. **Evaluate & Compare (`Report` & `Analysis`)**: Run containerized `scIB` evaluation (Docker image or Apptainer SIF), review statistical comparison tables and Optuna trials, and export CSV or LaTeX tables.
+8. **Return to Jupyter**: Load `embeddings.h5` (`latent`) straight back into `adata.obsm` for UMAPs, marker discovery, and manuscript figures.
+
+---
 
 ## Quick Start
 
-Prerequisites:
+**Prerequisites:** Python 3.11+ and [`uv`](https://docs.astral.sh/uv/).
 
-- Python 3.11+
-- `uv`
+Choose the execution backend that matches your machine:
 
-Choose one execution backend:
+- **Path A — Workstation with Docker**: Docker Engine + Compose v2.
+- **Path B — Docker-Free Linux / Workstation with Apptainer**: `apptainer` (or `singularity`) on `PATH`. No root or Docker daemon needed.
+- **Path C — HPC Cluster with Slurm + Apptainer**: `apptainer` (or `singularity`) plus Slurm (`sbatch`, `sacct`, `scancel`) on a shared filesystem.
 
-- Workstation: Docker with Compose v2.
-- HPC: Apptainer (or Singularity) plus Slurm (`sbatch`, `sacct`, and `scancel`). Docker is not required for this path.
-
-Docker workstation setup:
+### Path A: Docker Workstation
 
 ```bash
-make bootstrap-docker # install Docker support, initialize state, register models
-make services-up    # optional: MLflow on :25000 and Optuna Dashboard on :28080
-make setup-docker   # optional: GUI and host-evaluation dependencies
-make build-evaluate # optional: prebuild the evaluation image used by Evaluate
-make gui            # launch Streamlit on :28501
+make bootstrap-docker   # install deps + Docker SDK, initialize state root, register models
+make build-pca          # build one baseline image (or `make build-all` for every model + evaluator)
+make services-up        # optional: MLflow on :25000 and Optuna Dashboard on :28080
+make setup-docker       # optional: Streamlit GUI and host-evaluation extras
+make gui                # launch Streamlit GUI on http://localhost:28501
 ```
 
-Docker-free Slurm + Apptainer setup (validated against local runs on a real
-cluster; CI covers the same path with a local scheduler, not real Slurm):
-
-```bash
-make bootstrap-apptainer
-make setup                         # optional GUI + host-native evaluation
-make build-sif slug=pca            # definition-file build; no Docker daemon
-# Or build every built-in definition: make build-sifs
-make run-slurm MANIFEST=run_manifest.yaml OUTPUT_DIR=/scratch/mvr-run ACCEPT_DEGRADED=1 \
-  SLURM_ARGS="--partition batch --account <project>"
-uv run multiverse hpc collect --workdir /scratch/mvr-run
-```
-
-Optional observability services can also run without a Docker daemon. After
-`make setup-services`, start `make mlflow-host` and `make optuna-host` in
-separate terminals.
-
-SIFs built directly from a definition file do not carry an OCI source digest.
-For exploratory runs, opt into that degraded provenance explicitly with
-`ACCEPT_DEGRADED=1`. Publication runs should use a SIF with a recorded OCI
-digest instead.
-
-Then open the GUI at `http://localhost:28501` (or the port in `.env`). For a headless run, generate or edit `run_manifest.yaml` and use:
+Headless CLI run:
 
 ```bash
 uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output
 ```
 
-On HPC clusters, jobs are frozen on the submitting host and run one Slurm job
-each (validated against local runs on VSC wICE, see `RELEASING.md`):
+### Path B: Local Apptainer (No Docker Daemon)
 
 ```bash
-uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
-  --scheduler slurm --partition batch --account <project>
-uv run multiverse hpc collect --workdir /scratch/mvr-run
+make bootstrap-apptainer
+make setup              # optional: Streamlit GUI + evaluation extras
+# Derive a strict-provenance SIF from a pinned OCI digest (recommended for publications):
+uv run multiverse model build-sif --slug pca --from-digest ghcr.io/lab/pca@sha256:<digest>
+# Or build locally from the bundled Singularity.def (degraded provenance; opt in at run time):
+make build-sif slug=pca
+uv run multiverse run --backend apptainer --accept-degraded \
+  --manifest run_manifest.yaml --output store/artifacts/run_output
 ```
 
-See [Runner & Orchestration](docs/RUNNER.md) for the full Slurm workflow (shared paths, `--clusters`, per-job resources, sweeps).
+### Path C: HPC Cluster (Slurm + Apptainer)
 
-In the GUI (start the daemon first: `uv run multiverse daemon start`):
+On HPC clusters, jobs are **resolved and frozen once on the login/submitting host** and executed offline inside each Slurm allocation via `multiverse run-local` (validated on VSC wICE; see `RELEASING.md`). Place your state root, SIF directory (`MULTIVERSE_SIF_DIR`), and `--workdir` on storage visible to compute nodes (e.g. `$VSC_DATA` / `$VSC_SCRATCH`):
 
-1. Open **Catalog** and expand **Register a dataset or model** — give a
-   `dataset.yaml` path, or choose **dataset from fields**.
-2. Open **Plan & Run**, expand **Build a manifest from the catalog**, pick
-   dataset × model pairs, set hyperparameters, and click **Generate manifest**.
-3. Check the dry-run plan and the admission preview, then **Submit to daemon**.
-4. Open **Results** to follow the runs, verify bundles and download outputs.
-5. Open **Report** and click **Evaluate the latest launch** once runs reach
-   `ARTIFACT_SUCCESS`.
+```bash
+make bootstrap-apptainer
+make build-sif slug=pca            # or pull by OCI digest with `multiverse model build-sif --from-digest ...`
+uv run multiverse doctor --backend slurm
 
-For a full guided tutorial, see [Getting Started](docs/GETTING_STARTED.md).
+# Submit frozen jobs to Slurm (add --accept-degraded only for .def-built SIFs without an OCI digest):
+uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
+  --scheduler slurm --partition batch --account <project> --accept-degraded
+
+# Reconcile completed allocations with Slurm accounting and populate the launch cohort:
+uv run multiverse hpc collect --workdir /scratch/mvr-run
+
+# Score the cohort in the Apptainer evaluation SIF and generate comparison tables:
+uv run multiverse eval --backend apptainer --output /scratch/mvr-run
+uv run multiverse report --output /scratch/mvr-run --latex benchmark_table.tex
+```
+
+> **Observability without Docker:** On Apptainer hosts, the GUI sidebar (**Services**) can build and run MLflow and Optuna Dashboard directly as Apptainer SIFs (`docker-env/mlflow.def`, `docker-env/optuna.def`), or you can run them natively on the host after `make setup-services` via `make mlflow-host` and `make optuna-host`.
+
+See [Getting Started](docs/GETTING_STARTED.md) for a guided tutorial and [Runner & Orchestration](docs/RUNNER.md) for the complete Docker, Apptainer, Daemon, and Slurm operational reference.
+
+---
 
 ## The Jupyter Bridge
 
-Most users should keep doing their exploratory work in notebooks. multiverse is meant to sit between notebook curation and notebook interpretation.
+Multiverse sits cleanly between notebook curation and notebook interpretation.
 
-### Save a MuData Object for multiverse
+### 1. Save a `MuData` Object and Manifest from Jupyter
 
 ```python
 from pathlib import Path
-
 import mudata as md
+import yaml
 
-# Assume you already created these in Scanpy:
-# adata_rna  : AnnData with RNA counts/features
-# adata_atac : AnnData with ATAC counts/features
-
+# Assume adata_rna and adata_atac were prepared in Scanpy / Muon
 dataset_dir = Path("store/datasets/pbmc_rna_atac")
 data_dir = dataset_dir / "data"
 data_dir.mkdir(parents=True, exist_ok=True)
 
-mdata = md.MuData({
-    "rna": adata_rna,
-    "atac": adata_atac,
-})
-
-# Shared sample/cell metadata used by evaluation.
+mdata = md.MuData({"rna": adata_rna, "atac": adata_atac})
 mdata.obs["batch"] = adata_rna.obs["batch"].astype(str)
 mdata.obs["cell_type"] = adata_rna.obs["cell_type"].astype(str)
-
 mdata.write_h5mu(data_dir / "processed.h5mu")
-```
-
-Create the dataset manifest next to the data:
-
-```python
-import yaml
 
 manifest = {
     "name": "PBMC RNA+ATAC",
     "omics": ["rna", "atac"],
-    "raw_files": {
-        "rna": "data/processed.h5mu",
-        "atac": "data/processed.h5mu",
-    },
+    "processed_path": "data/processed.h5mu",
     "metadata_keys": {
         "batch": "batch",
         "cell_type": "cell_type",
     },
 }
-
 with open(dataset_dir / "dataset.yaml", "w") as f:
     yaml.safe_dump(manifest, f, sort_keys=False)
 ```
 
-Then register `store/datasets/pbmc_rna_atac/dataset.yaml` in the GUI Registry tab.
+Register and fingerprint it via the GUI **Catalog** view or CLI:
 
-### Read an Embedding Back into Jupyter
+```bash
+uv run multiverse data register --slug pbmc_rna_atac
+```
 
-After a successful run, copy the artifact path from the Results tab. The embedding file contains one HDF5 dataset named `latent`.
+### 2. Read a Verified Embedding Back into Jupyter
+
+Every promoted attempt bundle lives at `<output>/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>/` and contains an HDF5 dataset `latent` aligned to `.obs`:
 
 ```python
 from pathlib import Path
-
 import h5py
 import mudata as md
 import scanpy as sc
 
-artifact_dir = Path("store/artifacts/run_output/store/artifacts/<artifact-id>")
-# In practice, copy the exact artifact directory from the Results tab.
+bundle_dir = Path("store/artifacts/run_output/store/artifacts/<job-folder>/attempt-<id>")
 
-with h5py.File(artifact_dir / "embeddings.h5", "r") as f:
+with h5py.File(bundle_dir / "embeddings.h5", "r") as f:
     latent = f["latent"][:]
 
 mdata = md.read_h5mu("store/datasets/pbmc_rna_atac/data/processed.h5mu")
@@ -205,76 +239,59 @@ sc.tl.umap(adata)
 sc.pl.umap(adata, color=["batch", "cell_type"])
 ```
 
-See [Data Preparation](docs/DATA_PREPARATION.md) for more detailed examples for `AnnData`, `MuData`, RNA+ATAC, and RNA+ADT studies.
+---
 
-## Data State: Biological Assumptions
+## Publishing, Provenance, and Reviewer Verification
 
-multiverse does not decide what counts as appropriate biological preprocessing for your study. It makes your choices explicit and reproducible.
+Every Multiverse run produces an auditable scientific record:
 
-Recommended expectations:
+- **`run_manifest.yaml`** (`schema_version: 2`): exact datasets, models, canonical decimal strings for float hyperparameters, replicate count, `global_seed`, and requested metrics.
+- **`job_spec.json`**: host-path-free runtime specification read by the container from `/run/job_spec.json`, including SPEC-01 HKDF-derived per-library RNG seeds (`pythonhashseed`, `python_random`, `numpy`, `torch`, `generic`).
+- **`artifact_manifest.json` + `.sha256`**: cryptographic checksums of all outputs, platform git commit, dataset `content_digest`, enforced container isolation flags, hardware fingerprint, and—for Apptainer runs—the **dual-digest pair** (`runtime_image_identity.sif_digest` + `built_from` OCI digest).
+- **`.multiverse/launches/<launch_id>/evaluation_report.json`**: launch-scoped `scIB` metrics computed without mutating promoted bundles.
+- **Statistical reporting & reviewer CLI**:
+  ```bash
+  uv run multiverse verify <bundle-dir> --require-strict
+  uv run multiverse bundle export <bundle-dir> --output supplementary_bundle.tar.gz
+  uv run multiverse report --output store/artifacts/run_output --csv scores.csv --latex scores.tex
+  ```
 
-- Use matrices in the state expected by the selected model. Count-based probabilistic models generally expect count-like input; PCA-style baselines are often run on normalized/log-transformed features.
-- Keep raw counts available when possible, especially for RNA, ATAC, and ADT models that assume count data.
-- Preserve feature annotations such as `feature_types` when models need to distinguish genes, peaks, and proteins.
-- Provide a `batch`-like column for technical or donor effects you want assessed.
-- Provide a `cell_type`-like column when you want supervised bio-conservation metrics such as ARI, NMI, label silhouette, or cLISI.
-- Store metadata columns as categorical or string-like values, not mixed Python objects.
-- Record HVG selection and filtering choices in your notebook or supplementary methods.
-
-The platform checks whether metadata columns exist and whether batch metrics are meaningful. It does not silently invent biological labels.
-
-## Publishing and Reproducibility
-
-Every run is designed to leave a Methods trail:
-
-- `run_manifest.yaml` records the selected datasets, models, parameters, metrics, experiment name, and seed.
-- `job_spec.json` records the exact runtime instructions passed to each model container.
-- `metrics.json` records model-level metrics and histories when available.
-- `embeddings.h5` records the latent representation used for downstream evaluation.
-- `.multiverse/launches/<launch_id>/cohort.json` records the full launch cohort and readiness inputs.
-- `.multiverse/launches/<launch_id>/evaluations/<member_id>.json` records one structured evaluation outcome per cohort member.
-- `.multiverse/launches/<launch_id>/evaluation_report.json` records the launch-level comparison table derived from per-member results.
-- logs and provenance artifacts document what ran and where outputs were written.
-
-For a paper, include `run_manifest.yaml` and `provenance.json` when it is present in the run directory as Supplementary Material. Together with the archived input data, these files are the reproducibility contract for the benchmark: they record what was run, with which parameters, seed, metrics, and artifacts. In your Methods section, describe the dataset state, metadata keys, selected models, random seed, and metric families.
+---
 
 ## Documentation Map
 
-The docs follow Diátaxis:
+The documentation in [`docs/`](docs/index.md) follows the [Diátaxis](https://diataxis.fr/) framework and serves both bioinformaticians and MLOps engineers:
 
 | Type | Document | Purpose |
 |---|---|---|
-| Tutorial | [Getting Started](docs/GETTING_STARTED.md) | First complete run from notebook object to results. |
-| How-To | [Data Preparation](docs/DATA_PREPARATION.md) | Practical recipes for making data acceptable to multiverse. |
-| How-To | [Runner & Orchestration](docs/RUNNER.md) | Docker and Slurm execution paths, `--accept-degraded`, registry migration. |
-| Reference | [Models Glossary](docs/reference/MODELS_GLOSSARY.md) | Built-in model assumptions and hyperparameters. |
-| Reference | [Evaluation Metrics](docs/reference/EVALUATION_METRICS.md) | Bio-conservation and batch-correction metric definitions. |
-| Explanation | [Architecture](docs/ARCHITECTURE.md) | How the platform works internally, including the dual-SQLite split and sole-writer invariant. |
-| Explanation | [Developer Guide](docs/DEVELOPER_GUIDE.md) | Codebase conventions, test suite, and core boundaries. |
+| Home | [Documentation Home](docs/index.md) | Dual-audience orientation, concept glossary, and reading paths. |
+| Tutorial | [Getting Started](docs/GETTING_STARTED.md) | End-to-end first benchmark on Docker or Apptainer/Slurm. |
+| How-To | [Data Preparation](docs/DATA_PREPARATION.md) & [Data Registration](docs/DATA_REGISTRATION.md) | Formatting `AnnData`/`MuData`, metadata keys, and catalog fingerprinting. |
+| How-To | [Benchmarking](docs/BENCHMARKING.md) | Replicates, Optuna sweeps, `MetricPlan`-gated `scIB` evaluation, and statistical reports. |
+| How-To | [Runner & Orchestration](docs/RUNNER.md) | Docker, local Apptainer, frozen Slurm jobs, daemon workflows, and maintenance. |
+| How-To | [Adding a Model](docs/ADDING_A_MODEL.md) | Wrapping scripts (`multiverse model wrap`), dev-kit checks (`multiverse dev`), and container authoring. |
+| Reference | [GUI Reference](docs/GUI.md) & [Run Manifest](docs/RUN_MANIFEST.md) | Runtime switch (`Docker \| Apptainer`), views, and Manifest v2/v1 schemas. |
+| Reference | [Model Container Contract](docs/MODEL_CONTAINER_CONTRACT.md) & [Model Registration](docs/MODEL_REGISTRATION.md) | Zero-Path Contract v2 (`/run`, `/input/eval`, `/output`), dual-digest SIFs, and `model.yaml`. |
+| Reference | [Models Glossary](docs/reference/MODELS_GLOSSARY.md) & [Evaluation Metrics](docs/reference/EVALUATION_METRICS.md) | Built-in model assumptions and `scIB` bio-conservation / batch-correction definitions. |
+| Explanation | [Architecture](docs/ARCHITECTURE.md) & [Observability](docs/OBSERVABILITY.md) | Layered `multiverse.app` design, `LocalApptainerEngine`, frozen HPC seam, append-only catalog/journal truths, and MLflow/Optuna projections. |
+| Explanation | [Developer Guide](docs/DEVELOPER_GUIDE.md) | Codebase invariants, CI boundary gates, and test suite. |
 
-## Cookbook Preview
+---
 
-- **RNA+ATAC Integration for PBMC Multiome**: prepare paired RNA and ATAC modalities, compare MultiVI, MOFA, Mowgli, Cobolt, and PCA, then inspect whether immune cell labels remain separated.
-- **CITE-seq RNA+ADT Protein Integration**: prepare RNA and antibody-derived tags for TotalVI, evaluate protein-aware latent structure, and bring embeddings back into Scanpy.
-- **Cross-Donor Batch Correction in an Atlas Subset**: register donor metadata as the batch key, compare models by bio-conservation and batch-correction metrics, and produce a reproducible Methods bundle.
+## How to Cite Multiverse
 
-## How to Cite multiverse
-
-Until a formal paper or DOI is available, cite the repository or archived release used for the benchmark. Include the multiverse version or commit hash, `run_manifest.yaml`, and run provenance artifacts with Supplementary Material.
-
-Suggested wording:
+Until a formal preprint or DOI is published, cite the repository release or commit hash used for your study and attach `run_manifest.yaml` plus exported provenance bundles as Supplementary Material:
 
 ```text
-Integration benchmarks were executed with multiverse (version/commit: <commit>). The full
-benchmark recipe, including datasets, models, hyperparameters, random seed, and requested
-metrics, is provided as Supplementary File X (`run_manifest.yaml`). Per-run provenance and
-model artifacts are archived with the analysis.
+Multimodal single-cell integration benchmarks were executed with Multiverse (version/commit: <commit>).
+The complete benchmark recipe—including dataset digests, container identities, hyperparameters,
+replicates, and global seed—is archived as Supplementary File X (`run_manifest.yaml`), with
+cryptographically verified per-run bundles validated via `multiverse verify`.
 ```
 
 ## License
 
 Distributed under the MIT License. See `LICENSE` for details.
-
 
 <!-- MARKDOWN LINKS & IMAGES -->
 [contributors-shield]: https://img.shields.io/github/contributors/sifrimlab/multiverse.svg?style=for-the-badge
@@ -284,6 +301,6 @@ Distributed under the MIT License. See `LICENSE` for details.
 [stars-shield]: https://img.shields.io/github/stars/sifrimlab/multiverse.svg?style=for-the-badge
 [stars-url]: https://github.com/sifrimlab/multiverse/stargazers
 [issues-shield]: https://img.shields.io/github/issues/sifrimlab/multiverse.svg?style=for-the-badge
-[issues-url]: https://github.com/sifrimlab/multi-verse/issues
+[issues-url]: https://github.com/sifrimlab/multiverse/issues
 [license-shield]: https://img.shields.io/badge/license-MIT-green?style=for-the-badge
 [license-url]: https://github.com/sifrimlab/multiverse/LICENSE

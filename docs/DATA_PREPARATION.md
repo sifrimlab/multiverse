@@ -1,62 +1,65 @@
 # Data Preparation
 
-This how-to explains how to prepare biological data for multiverse.
+This how-to explains how to prepare single-cell and multimodal biological datasets (`AnnData` / `MuData`) in Jupyter or R before registering them in Multiverse.
 
-Multiverse expects a well-formed `MuData` file, plus explicit metadata keys that say which column represents batch and which column represents biological labels.
+---
 
-## Data State: What multiverse Assumes
+## Biological Data Principles in Multiverse
 
-Multiverse does not perform scientific preprocessing decisions for you. It preserves and records the choices you make before registration.
+Multiverse **does not** silently alter your scientific preprocessing choices. Instead, it preserves your prepared matrices, fingerprints their exact bytes with SHA-256, and makes your metadata and preprocessing choices explicit and reproducible across Docker and Apptainer runs.
 
-| Requirement | Practical guidance |
+| Requirement | Practical Guidance |
 |---|---|
-| Cells are observations | Cell barcodes should be in `.obs_names`. |
-| Features are variables | Genes, peaks, proteins, etc. should be in `.var_names`. |
-| Modalities are explicit | Use `MuData` modalities such as `rna`, `atac`, and `adt` for multimodal studies. |
-| `batch_key` metadata is present | Use a string or categorical `.obs` column for donor, chemistry, lane, site, or another nuisance source. If not available, we will assign the same default value for all samples.|
-| `cell_type_key` metadata is present when available | Use a string or categorical `.obs` column. |
-| Preprocessing | Store the matrix state as raw counts, perform the processing expected by the selected models in the implementation through the GUI/manifest file, and document normalization, filtering, and HVG selection. |
+| **Cells are observations (`.obs`)** | Unique cell barcodes must live in `.obs_names`; multimodal `MuData` modalities should align over the shared cell universe. |
+| **Features are variables (`.var`)** | Genes (`rna`), peaks/regions (`atac`), or surface proteins (`adt`) live in `.var_names`. |
+| **Explicit modalities** | Use canonical lowercase modality names (`rna`, `atac`, `adt`) when constructing `MuData` objects and `dataset.yaml`. |
+| **`batch_key` in `.obs`** | String or categorical column naming donor, chemistry, sequencing lane, or site (`>= 2` distinct groups required for batch-correction metrics). |
+| **`cell_type_key` in `.obs`** | String or categorical column naming biological cell states (`>= 2` distinct groups required for supervised bio-conservation and label-conditioned batch metrics). |
+| **Matrix state** | Match the statistical assumptions of your chosen models (raw integer counts for count-based VAEs like `MultiVI`/`TotalVI`/`Cobolt`; log-normalized features or configurable preprocessing for linear/factor models like `PCA`/`MOFA`). |
 
-## Raw Counts, Normalized Data, and HVGs
+---
 
-Different models make different assumptions. Multiverse records what you run, but it does not convert one scientific data state into another without your knowledge.
+## Raw Counts, Normalization, and Highly Variable Features
 
-Recommended practice:
+Different integration models make different distributional assumptions:
 
-- Keep raw counts in a layer or adjacent file when possible.
-- For PCA baselines, normalized and log-transformed matrices with HVG selection are often appropriate.
-- For probabilistic count models, preserve count-like input unless the model documentation says otherwise.
+- **Probabilistic count models (`MultiVI`, `TotalVI`, `Cobolt`)** generally expect raw or count-like non-negative matrices.
+- **Factor and linear baselines (`PCA`, `MOFA`, `MOFA-Cpu`, `Mowgli`)** often operate on normalized, log-transformed, and HVG-filtered matrices—either prepared upstream in your notebook or configured via `model.yaml` / `jobs[].preprocessing` overrides (`n_top_genes`, `normalization_target_sum`, `log_normalization`, `scale`).
 
-## Metadata Columns
+Keep your upstream curation notebook alongside `dataset.yaml` so your exact filtering thresholds and matrix states are documented for your Methods section.
 
-Your registered `batch` and `cell_type` keys control which metrics are possible.
+---
+
+## Metadata Columns and Honest Metric Gating (`MetricPlan`)
+
+Standardize your batch and biological label columns as clean strings or categoricals before saving:
 
 ```python
 adata.obs["batch"] = adata.obs["donor_id"].astype(str)
 adata.obs["cell_type"] = adata.obs["manual_annotation"].astype(str)
 ```
 
-Use stable labels:
+- **Good `batch` values**: `donor_1`, `donor_2`, `10x_v3`, `site_leuven`.
+- **Good `cell_type` values**: `CD4 T`, `CD8 T`, `B cell`, `CD14 Monocyte`, `NK`.
+- Avoid mixed Python object types, `NaN` holes, or accidental whitespace variants.
 
-- Good `batch` values: `donor_1`, `donor_2`, `10x_v2`, `10x_v3`, `site_a`.
-- Good `cell_type` values: `CD4 T`, `B cell`, `monocyte`, `NK`.
-- Avoid mixed types, empty strings, and columns with many accidental spellings.
+> **What happens if `batch` or `cell_type` is missing?**
+> Models still train and produce `embeddings.h5` normally! During post-run `scIB` evaluation, `MetricPlan` (`multiverse/evaluation/metric_plan.py`) checks whether each key exists in `.obs` and contains **at least 2 distinct groups**. If a key is absent or single-valued, Multiverse skips the inapplicable metric family and reports **`N/A`** with a clear human-readable reason in `evaluation_report.json` and the GUI—it **never** fabricates random placeholder labels.
 
-If `cell_type` or `batch` is missing, Multiverse can still run models, but the evaluation metrics pipeline cannot run without having both available. To circumvent this limitation in the scib-metrics source code, we assign random labels for the samples for each of the missing keys (for now). **Therefore, in case a label is misisng, the results shown for that missing label might be misleading.**
+---
 
-## Prepare RNA AnnData
+## Recipe 1: Single-Modality RNA (`AnnData` `.h5ad`)
 
 ```python
 from pathlib import Path
-
 import scanpy as sc
+import yaml
 
 adata = sc.read_h5ad("notebooks/processed_pbmc.h5ad")
-
 adata.obs["batch"] = adata.obs["donor_id"].astype(str)
 adata.obs["cell_type"] = adata.obs["annotation"].astype(str)
 
-# Example PCA-oriented state. Adjust to your study and selected models.
+# Example normalized state for linear/factor baselines:
 sc.pp.normalize_total(adata, target_sum=1e4)
 sc.pp.log1p(adata)
 sc.pp.highly_variable_genes(adata, n_top_genes=3000)
@@ -64,58 +67,67 @@ sc.pp.highly_variable_genes(adata, n_top_genes=3000)
 dataset_dir = Path("store/datasets/pbmc_rna")
 data_dir = dataset_dir / "data"
 data_dir.mkdir(parents=True, exist_ok=True)
-
 adata.write_h5ad(data_dir / "rna.h5ad")
-```
-
-Create the manifest:
-
-```python
-import yaml
 
 manifest = {
     "name": "PBMC RNA",
     "omics": ["rna"],
-    "raw_files": {
-        "rna": "data/rna.h5ad",
-    },
-    "metadata_keys": {
-        "batch": "batch",
-        "cell_type": "cell_type",
-    },
+    "raw_files": {"rna": "data/rna.h5ad"},
+    "metadata_keys": {"batch": "batch", "cell_type": "cell_type"},
 }
-
 with open(dataset_dir / "dataset.yaml", "w") as f:
     yaml.safe_dump(manifest, f, sort_keys=False)
 ```
 
+---
 
-## Register Through the GUI
+## Recipe 2: Multimodal RNA + ATAC or CITE-seq RNA + ADT (`MuData` `.h5mu`)
 
-Sequential GUI workflow:
-
-1. Start multiverse and open `http://localhost:28501`.
-2. Open the **Catalog** view and expand **Register a dataset or model**.
-3. If you already wrote `dataset.yaml`, choose **dataset** and enter the manifest path.
-4. If you want the GUI to create the manifest, choose **dataset from fields** and fill in dataset name, omics, file paths, `batch_key`, and `cell_type_key`.
-5. Click **Register** (or **Register dataset**).
-6. Confirm the dataset appears in the Datasets table; raw-file datasets are offered for **Preprocess**.
-
-## Read Results Back into Jupyter
-
-Each successful run writes `embeddings.h5` with a dataset named `latent`.
+When you already assemble a multimodal `MuData` object in Python, write `data/processed.h5mu` directly and use `processed_path` so registration fingerprints it immediately without a separate preprocessing step:
 
 ```python
 from pathlib import Path
+import mudata as md
+import yaml
 
+dataset_dir = Path("store/datasets/pbmc_multiome")
+data_dir = dataset_dir / "data"
+data_dir.mkdir(parents=True, exist_ok=True)
+
+mdata = md.MuData({"rna": adata_rna, "atac": adata_atac})
+mdata.obs["batch"] = adata_rna.obs["donor_id"].astype(str)
+mdata.obs["cell_type"] = adata_rna.obs["cell_type"].astype(str)
+mdata.write_h5mu(data_dir / "processed.h5mu")
+
+manifest = {
+    "name": "PBMC Multiome RNA+ATAC",
+    "omics": ["rna", "atac"],
+    "processed_path": "data/processed.h5mu",
+    "metadata_keys": {"batch": "batch", "cell_type": "cell_type"},
+}
+with open(dataset_dir / "dataset.yaml", "w") as f:
+    yaml.safe_dump(manifest, f, sort_keys=False)
+```
+
+*(For CITE-seq RNA + surface protein studies with `TotalVI`, use `{"rna": adata_rna, "adt": adata_adt}` and `omics: ["rna", "adt"]`.)*
+
+---
+
+## Register & Read Embeddings Back into Jupyter
+
+Register via the GUI **Catalog** view or CLI (`uv run multiverse data register --slug pbmc_multiome`). After a benchmark run reaches `ARTIFACT_SUCCESS`, load `/latent` back into Scanpy:
+
+```python
+from pathlib import Path
 import h5py
 import mudata as md
 import scanpy as sc
 
-artifact_dir = Path("store/artifacts/run_output/store/artifacts/<artifact-id>")
-# Copy the exact path from the Results tab.
+bundle_dir = Path(
+    "store/artifacts/run_output/store/artifacts/<experiment>_<dataset>_<model>_<jobid12>/attempt-<attempt12>"
+)
 
-with h5py.File(artifact_dir / "embeddings.h5", "r") as f:
+with h5py.File(bundle_dir / "embeddings.h5", "r") as f:
     latent = f["latent"][:]
 
 mdata = md.read_h5mu("store/datasets/pbmc_multiome/data/processed.h5mu")
@@ -127,37 +139,13 @@ sc.tl.umap(adata)
 sc.pl.umap(adata, color=["batch", "cell_type"])
 ```
 
-For `MuData`, attach the embedding to a modality or to a notebook-side AnnData object used for plotting. The important point is that row order must match the cells used by the model run.
+---
 
 ## Publishing Checklist
 
-Before writing the paper, keep a copy of the files that make the run reproducible:
+Archive these artifacts alongside your manuscript:
 
-- `dataset.yaml` for each dataset;
-- the notebook or script that produced the registered `.h5ad` or `.h5mu`;
-- `run_manifest.yaml`;
-- each successful run's `job_spec.json`;
-- `metrics.json`;
-- `run.log` and `container.log`;
-- `provenance.json` or other provenance artifacts when present in the run directory.
-
-In the Methods section, report:
-
-- matrix state for each modality;
-- filtering thresholds;
-- normalization and transformation choices;
-- HVG or peak selection rules;
-- batch and cell-type metadata keys;
-- model names and versions;
-- random seed;
-- metric families used for bio-conservation and batch correction.
-
-Recommended wording:
-
-```text
-All integration benchmarks were executed with multiverse. The benchmark plan, including
-dataset identifiers, model selections, hyperparameters, random seed, and requested
-metrics, is provided as `run_manifest.yaml` in the Supplementary Material. Per-run
-runtime instructions and provenance files are provided with the corresponding model
-artifacts.
-```
+- The curation notebook/script and `dataset.yaml` (whose SHA-256 `content_digest` is stamped in every bundle);
+- `run_manifest.yaml` (`schema_version: 2`);
+- Verified run bundles (`uv run multiverse verify <bundle-dir>`) or `.tar.gz` exports (`uv run multiverse bundle export`);
+- `evaluation_report.json` and statistical tables from `uv run multiverse report --latex`.

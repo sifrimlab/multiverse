@@ -1,42 +1,82 @@
 # Evaluation Metrics
 
-This reference explains the biological and technical metrics used to compare model outputs. The platform evaluates successful model runs from their saved latent embeddings, then records metrics for comparison in the results tables and MLflow when tracking is enabled.
+This reference explains the biological conservation and technical batch-correction metrics Multiverse computes to compare multimodal integration models, how metadata eligibility gating (`MetricPlan`) works, and how replicate uncertainty is reported.
 
-## Required Dataset Metadata
+---
 
-Evaluation depends on metadata registered with the dataset:
+## Containerized `scIB` Scoring Across Docker and Apptainer
 
-| Metadata key | Purpose |
-|---|---|
-| `batch_key` | Observation column identifying experimental batch, donor, technology, or another known nuisance grouping. Required for batch-correction metrics. |
-| `cell_type_key` | Observation column identifying biological labels. Used by supervised bio-conservation metrics. |
+Cross-model evaluation runs inside a dedicated container (`multiverse eval --backend auto`) rather than inside individual model containers:
 
-**Important note:** If `cell_type` or `batch` is missing, Multiverse can still run models, but the evaluation metrics pipeline cannot run without having both available. To circumvent this limitation in the scib-metrics source code, we assign random labels for the samples for each of the missing keys (for now). **Therefore, in case a label is misisng, the results shown for that missing label might be misleading.**
+- **Docker mode**: `multiverse-evaluate` built from `docker-env/evaluation.Dockerfile`.
+- **Apptainer / HPC mode**: `multiverse-evaluate.sif` built automatically on first use from `docker-env/evaluation.def` (packaging Python `scib-metrics` plus conda-forge R and `kBET`).
+- **Host fallback**: `--backend host` when `multiverse[eval]` is installed (`make setup`).
 
-We use Bio-conservation and Batch-correction metrics from [scib-metrics](https://scib-metrics.readthedocs.io/en/stable/api.html). For more information about these metrics, please consult the scib-metrics package.
+Promoted model bundles are mounted **read-only** so scoring never modifies validated training artifacts.
 
+---
 
-## Interpretation Notes
+## Metadata Keys & Honest Eligibility Gating (`MetricPlan`)
 
-Use bio-conservation and batch-correction metrics together. A model can mix batches well by erasing meaningful cell-type structure, or preserve biology while leaving strong technical separation. The most defensible interpretation is therefore comparative: inspect both metric groups across the same dataset, metadata keys, and selected model set.
+Evaluation consumes the `.obs` columns registered in each dataset's `dataset.yaml` (`metadata_keys`):
 
-Metric availability is part of the result. If a supervised metric is absent, first check whether the dataset was registered with a valid `cell_type_key` and contains more than one unique value. If batch-correction metrics are absent, check that the registered `batch_key` exists and contains more than one unique value.
+| Metadata Key | Biological Meaning | Eligibility Requirement (`MetricPlan`) |
+|---|---|---|
+| `cell_type_key` (mapped to `label_key` in `scIB`) | Ground-truth or curated biological cell state (e.g. `CD4 T`, `B cell`, `NK`). | Present in `.obs` with **$\ge 2$ distinct groups** → enables **Bio-conservation** metrics. |
+| `batch_key` | Experimental batch, donor, chemistry, sequencing lane, or site. | Both `batch_key` **and** `cell_type_key` present in `.obs` with **$\ge 2$ distinct groups** each → enables **Batch-correction** metrics (several batch metrics, such as per-label `kBET` and graph connectivity, condition on cell labels). |
 
-## Model-Level Metrics
+> **No fabricated placeholder labels:** Whenever a required key is missing or contains fewer than 2 distinct values, `MetricPlan` (`multiverse/evaluation/metric_plan.py`) omits that `scIB` family and stamps **`N/A`** with a clear human-readable explanation in `evaluations/<member_id>.json` and `evaluation_report.json`. Multiverse never invents random dummy labels.
 
-Model-level metrics come from each model wrapper and are written to `metrics.json` before cross-model evaluation. They are useful for diagnostics but should not be treated as interchangeable biological benchmark scores.
+---
 
-| Model | Default model-level metrics |
-|---|---|
-| PCA | `total_variance` |
-| MOFA | `total_variance` |
-| MultiVI | `silhouette_score` when labels are available |
-| TotalVI | `elbo_train`, `reconstruction_loss_train` |
-| Mowgli | `ot_loss` |
-| Cobolt | `loss` |
+## Metric Families ([`scib-metrics`](https://scib-metrics.readthedocs.io/en/stable/api.html))
 
-Losses and ELBO values are model-specific training diagnostics. They can help compare trials of the same model, especially during Optuna sweeps, but they should not be used alone to rank different model families.
+### 1. Bio-Conservation Metrics (Higher = Better Biological Structure)
 
-## How to Cite Metric Results
+Measure how faithfully the integrated latent embedding (`embeddings.h5:/latent`) preserves biological cell populations:
 
-When reporting metrics, cite multiverse and the underlying metric or model method where appropriate. Archive `run_manifest.yaml`, `metrics.json`, and provenance files so readers can connect each reported value to its run recipe.
+- **Cluster agreement (`ARI`, `NMI` via Leiden clustering)**: Agreement between unsupervised clusters on the latent neighbor graph and annotated `cell_type_key` labels.
+- **Silhouette label (`ASW label`)**: Compactness and separation of annotated cell types in latent space.
+- **Cell-type LISI (`cLISI`) / Isolated label scores**: Local neighborhood purity and preservation of rare or batch-specific cell populations.
+
+### 2. Batch-Correction Metrics (Higher = Better Technical Mixing)
+
+Measure how effectively technical donor/chemistry variation (`batch_key`) is mixed within shared biological states:
+
+- **Silhouette batch (`ASW batch`)**: Absence of batch-driven separation within cell types.
+- **Integration LISI (`iLISI`) & `kBET`**: Local batch mixing in k-nearest-neighbor neighborhoods.
+- **Graph connectivity / PCR comparison**: Connectedness of same-cell-type subgraphs across batches and reduction in variance explained by technical batch.
+
+### Interpreting the Trade-Off
+
+Always interpret bio-conservation and batch-correction families **together**:
+
+- A trivial over-correcting model can achieve high batch mixing by collapsing distinct cell types together (low bio-conservation).
+- An under-correcting model can preserve cell-type clusters within each donor while leaving strong donor separation (low batch correction).
+
+---
+
+## Statistical Comparison Across Replicates (`multiverse report`)
+
+Single training runs cannot distinguish genuine algorithmic gains from random initialization noise. When you configure `replicates: N` ($N \ge 2$) in `run_manifest.yaml`:
+
+- `multiverse report` aggregates replicate scores into **`mean ± SD`** per `(dataset, model, metric)`.
+- Single-seed runs are stamped **`"n=1: no uncertainty estimate"`** (including a footnote in `--latex` `booktabs` exports).
+- Pairwise model comparisons run an **exact unpaired permutation test** over replicate scores with **Holm family-wise error correction** per metric family.
+
+---
+
+## Model-Reported Training Telemetry (`metrics.json`)
+
+Before cross-model `scIB` evaluation, individual model wrappers also record internal training diagnostics to `/output/metrics.json` (and `/output/metrics.jsonl` via `EpochLogger`):
+
+| Model Package | Typical Self-Reported Telemetry | Appropriate Use |
+|---|---|---|
+| `PCA` | `total_variance` | Explained variance sanity check & single-model sweeps. |
+| `MOFA` / `MOFA-Cpu` | `total_variance` | Factor variance diagnostics. |
+| `MultiVI` | `silhouette_score`, `elbo` history | Convergence monitoring & MultiVI Optuna tuning. |
+| `TotalVI` | `elbo_train`, `reconstruction_loss_train` | Convergence monitoring & TotalVI Optuna tuning. |
+| `Mowgli` | `ot_loss` | Optimal-transport convergence monitoring. |
+| `Cobolt` | `loss` | Hierarchical ELBO loss convergence. |
+
+Self-reported losses live on incompatible mathematical scales across model families—use them to diagnose convergence or drive within-model Optuna sweeps, and rely on `scIB` cohort evaluations for cross-model rankings.

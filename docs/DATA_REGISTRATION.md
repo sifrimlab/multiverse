@@ -1,143 +1,143 @@
 # Data Registration
 
-This how-to explains how to make a prepared dataset visible to multiverse through the Streamlit **Catalog** view. The CLI equivalent is `make register slug=<slug>` or `uv run multiverse data register --slug <slug>`.
+This how-to explains how to onboard a prepared biological dataset into the Multiverse catalog (`<state_root>/catalog/events.jsonl`) via the Streamlit **Catalog** view or the CLI (`uv run multiverse data register`).
 
-Use [Data Preparation](DATA_PREPARATION.md) for notebook-side formatting details. This page focuses on onboarding the prepared files into the platform.
+For notebook-side formatting of `AnnData` and `MuData` files, see [Data Preparation](DATA_PREPARATION.md).
 
-## What Registration Does
+---
 
-Registration tells multiverse:
+## What Registration & Fingerprinting Do
 
-- what the dataset is called;
-- which modalities are available;
-- where the prepared files live;
-- which `.obs` column is the batch key;
-- which `.obs` column is the cell-type key.
+Registering a dataset appends a hash-chained `dataset_registered` event to `<state_root>/catalog/events.jsonl`. Whenever the processed `.h5mu` / `.h5ad` file is present, Multiverse also computes its **SPEC-01 SHA-256 `content_digest`** and cell count (`n_obs`), appending a `dataset_fingerprinted` event automatically—making the dataset **Grade 6 (strict-acceptable)** immediately for both Docker and HPC Apptainer runs.
 
-## Tutorial: Register a Dataset Visually
+```mermaid
+flowchart LR
+    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
 
-1. Start multiverse and open the Streamlit GUI.
-2. Open the **Catalog** view and expand **Register a dataset or model**.
-3. Choose **dataset from fields** if you do not already have a `dataset.yaml`.
-4. Enter a descriptive dataset name, for example `PBMC Multiome RNA+ATAC`, and a slug.
-5. Select available omics: `rna`, `atac`, `adt`, or `other`.
-6. Enter the processed `.h5mu`/`.h5ad`, or the path to each raw `.h5ad`.
-7. Enter the obs batch key, for example `donor_id`, `sample`, or `chemistry`.
-8. Enter the obs cell-type key, for example `cell_type`, `annotation`, or `cell_ontology_class`.
-9. Click **Register dataset**.
-10. Raw-file datasets appear under **Not preprocessed yet**: click **Preprocess**.
-11. Confirm the dataset appears in the Datasets table.
-
-## Hello World Dataset
-
-Minimal RNA-only dataset manifest:
-
-```yaml
-name: "Hello PBMC RNA"
-omics: ["rna"]
-raw_files:
-  rna: "data/rna.h5ad"
-metadata_keys:
-  batch: "batch"
-  cell_type: "cell_type"
+    DY["dataset.yaml<br/>raw_files or processed_path"]:::bio --> REG["multiverse data register"]:::control
+    REG -->|if raw_files| PREP["multiverse data preprocess<br/>-> data/processed.h5mu"]:::control
+    PREP --> FP["SHA-256 Content Fingerprint<br/>+ n_obs + .obs key check"]:::gate
+    REG -->|if processed_path| FP
+    FP --> CAT[("catalog/events.jsonl<br/>Grade 6 Dataset Identity")]:::truth
 ```
 
-Folder layout:
+---
+
+## Two Registration Modes
+
+A `dataset.yaml` manifest declares **exactly one** of `raw_files` or `processed_path`:
+
+1. **Processed Registration (`processed_path` — fastest when you already have a `.h5mu` or `.h5ad`)**:
+   ```yaml
+   name: "PBMC Multiome (Processed)"
+   omics: ["rna", "atac"]
+   processed_path: "data/processed.h5mu"
+   metadata_keys:
+     batch: "batch"
+     cell_type: "cell_type"
+   ```
+   Ready and SHA-256 fingerprinted in a single step.
+
+2. **Raw Per-Modality Ingestion (`raw_files` — fuses separate modality files into `data/processed.h5mu`)**:
+   ```yaml
+   name: "Hello PBMC RNA"
+   omics: ["rna"]
+   raw_files:
+     rna: "data/rna.h5ad"
+   metadata_keys:
+     batch: "batch"
+     cell_type: "cell_type"
+   ```
+   Follow registration with `uv run multiverse data preprocess --slug hello_pbmc` (or click **Preprocess** in the GUI **Catalog** view).
+
+Expected folder layout:
 
 ```text
 store/datasets/hello_pbmc/
   dataset.yaml
   data/
-    rna.h5ad
+    rna.h5ad            # raw input (if using raw_files)
+    processed.h5mu      # materialized input mounted at /input/eval/data.h5mu
 ```
 
-Notebook-side sanity check:
+---
 
-```python
-import scanpy as sc
+## Register Visually in the GUI
 
-adata = sc.read_h5ad("store/datasets/hello_pbmc/data/rna.h5ad")
-assert "batch" in adata.obs
-assert "cell_type" in adata.obs
-assert adata.n_obs > 0
-assert adata.n_vars > 0
-```
+1. Start the GUI (`make gui`) and confirm the sidebar **State root** points to your target project state directory.
+2. Open **Catalog** and expand **Register a dataset or model**.
+3. Choose **dataset** (if you already wrote `dataset.yaml`) or **dataset from fields** (to fill name, slug, omics, file paths, `batch_key`, and `cell_type_key` directly in the browser).
+4. Click **Register** (or **Register dataset**).
+5. If your dataset used `raw_files`, click **Preprocess** under *Not preprocessed yet*.
+6. Confirm the dataset appears in the **Datasets** table with its cell count (`n_obs`) and content fingerprint.
 
+---
 
-## Two registration modes
-
-A dataset can be registered in one of two ways:
-
-- **Raw ingestion** — declare `raw_files` and run preprocessing to fuse them
-  into `data/processed.h5mu` (shown above).
-- **Processed registration** — you already have a processed `.h5mu`/`.h5ad`
-  and want to register it directly, skipping preprocessing. Declare
-  `processed_path` instead of `raw_files`:
-
-```yaml
-name: "Hello PBMC (processed)"
-omics: ["rna"]
-processed_path: "data/processed.h5mu"
-metadata_keys:
-  batch: "batch"
-  cell_type: "cell_type"
-```
-
-The manifest must provide exactly one of `raw_files` or `processed_path`.
-Model runs always consume the processed `.h5mu`; `raw_files` belongs only to
-the raw-ingestion workflow.
-
-## Register from the CLI
-
-For a dataset stored at `store/datasets/hello_pbmc/dataset.yaml`:
+## Register & Manage from the CLI
 
 ```bash
+# Register one dataset under store/datasets/<slug>/dataset.yaml:
 uv run multiverse data register --slug hello_pbmc
-# or with an explicit manifest path
-uv run multiverse data register --manifest store/datasets/hello_pbmc/dataset.yaml
-```
+# or from any path:
+uv run multiverse data register --manifest /shared/datasets/hello_pbmc/dataset.yaml
 
-Use `--update` when you intentionally changed an existing manifest:
-
-```bash
+# Update an intentionally modified dataset manifest:
 uv run multiverse data register --slug hello_pbmc --update
+
+# Batch-register every store/datasets/*/dataset.yaml:
+make register-all-datasets
+
+# Materialize processed.h5mu for raw_files datasets:
+uv run multiverse data preprocess --slug hello_pbmc
+
+# Backfill SHA-256 content fingerprints for any unfingerprinted catalog datasets:
+uv run multiverse catalog fingerprint
+uv run multiverse catalog list
 ```
+
+---
 
 ## Reference: `dataset.yaml` Fields
 
 | Field | Required | Meaning | Example |
 |---|---|---|---|
-| `name` | Yes | Human-readable dataset name. | `PBMC Multiome RNA+ATAC` |
-| `omics` | Yes | Modalities available in the dataset. | `["rna", "atac"]` |
-| `raw_files` | Conditional | Mapping from modality to raw file path relative to the dataset folder. Required for raw ingestion; omit when using `processed_path`. | `rna: "data/rna.h5ad"` |
-| `processed_path` | Conditional | Path (relative to the dataset folder) to an already-processed `.h5mu`/`.h5ad`. Required for processed registration; omit when using `raw_files`. | `data/processed.h5mu` |
-| `metadata_keys.batch` | Recommended | `.obs` column used for batch-correction metrics. | `donor_id` |
-| `metadata_keys.cell_type` | Optional | `.obs` column used for supervised bio-conservation metrics. | `cell_type` |
+| `name` | Yes | Human-readable dataset display name. | `"PBMC Multiome RNA+ATAC"` |
+| `omics` | Yes | Canonical lowercase modalities present in the dataset. | `["rna", "atac"]` |
+| `processed_path` | Conditional | Path (relative to `dataset.yaml`) to an already-prepared `.h5mu` / `.h5ad`. Omit `raw_files`. | `"data/processed.h5mu"` |
+| `raw_files` | Conditional | Mapping of modality slug to raw `.h5ad` path (relative to `dataset.yaml`). Omit `processed_path`. | `rna: "data/rna.h5ad"` |
+| `metadata_keys.batch` | Recommended | `.obs` column identifying technical batch / donor (`>= 2` groups for batch-correction metrics). | `"donor_id"` |
+| `metadata_keys.cell_type` | Optional | `.obs` column identifying biological cell labels (`>= 2` groups for bio-conservation metrics). | `"cell_type"` |
 
-## Explanation: Why Metadata Keys Matter
+---
 
-The same embedding can look good or bad depending on the biological question. `batch_key` tells multiverse which technical or donor grouping should be mixed. `cell_type_key` tells multiverse which biological labels should be preserved.
+## Why Metadata Keys Control `scIB` Eligibility
 
 ```mermaid
 flowchart TD
-    A[Prepared AnnData or MuData] --> B[batch_key]
-    A --> C[cell_type_key]
-    B --> D[Batch-correction metrics]
-    C --> E[Bio-conservation metrics]
-    D --> F[Comparison report]
-    E --> F
+    classDef bio fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
+    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+
+    A["Prepared Dataset (.obs)"]:::bio --> B{"cell_type_key present<br/>& >= 2 groups?"}:::gate
+    A --> C{"batch_key AND cell_type_key<br/>both >= 2 groups?"}:::gate
+
+    B -->|Yes| D["Bio-Conservation Metrics<br/>(ARI, NMI, ASW label, cLISI)"]:::truth
+    B -->|No| NA1["Reported as N/A with reason"]:::bio
+
+    C -->|Yes| E["Batch-Correction Metrics<br/>(ASW batch, iLISI, kBET, graph)"]:::truth
+    C -->|No| NA2["Reported as N/A with reason"]:::bio
 ```
+
+---
 
 ## Common Errors
 
-| Symptom | Likely cause | What to do |
+| Symptom | Likely Cause | What to Do |
 |---|---|---|
-| Dataset does not appear after registration | The GUI reads another state root. | Check the sidebar's **State root** (registration writes `MULTIVERSE_STATE_DIR`). |
-| Registration fails with missing file | `raw_files` path is wrong. | Make paths relative to `store/datasets/<slug>/`. |
-| Batch metrics are skipped | Batch column missing or has one value. | Check `adata.obs[batch_key].value_counts()` in Jupyter. |
-| Label metrics are skipped | `cell_type_key` missing or misspelled. | Confirm the column name exactly matches `.obs`. |
-| A model is incompatible | Dataset modalities do not match model requirements. | Choose a compatible model in Configure. |
-
-## How to Cite Registered Data
-
-For publications, archive the `dataset.yaml` file with the notebook that produced the `.h5ad` or `.h5mu`. In Methods, report the matrix state, filtering, normalization, batch key, and cell-type key.
+| Dataset missing in GUI after CLI registration | CLI and GUI pointed at different state roots. | Check `MULTIVERSE_STATE_DIR` and the GUI sidebar's **State root**. |
+| Registration fails with missing file | Relative path in `raw_files` or `processed_path` is wrong. | Make paths relative to the directory containing `dataset.yaml`. |
+| Pre-0.3.0 registered datasets missing | Legacy SQLite registries (`asset_registry.db`) are no longer read directly. | Run `uv run multiverse migrate` once to import them into `catalog/events.jsonl`. |
+| Batch or bio metrics show `N/A` | `.obs` column missing or has fewer than 2 distinct values. | Check `adata.obs[key].value_counts()` in Jupyter and re-register with `--update`. |

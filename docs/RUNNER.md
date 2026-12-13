@@ -1,466 +1,349 @@
 # Runner & Orchestration
 
-> **Slurm:** `multiverse hpc submit` passed the local-vs-Slurm equivalence
-> check on a real cluster (VSC wICE, `RELEASING.md`), so it no longer needs
-> `--experimental` (the flag is accepted and ignored). Docker is the default
-> backend.
+This guide covers how Multiverse turns a `run_manifest.yaml` into verified, reproducible artifact bundles across **three interchangeable execution paths**:
 
-This page documents the current execution path for turning `run_manifest.yaml` into validated artifact bundles.
+1. **Workstation Docker** (default local daemon path)
+2. **Local Apptainer** (daemonless, Docker-free single-node execution)
+3. **HPC Slurm + Apptainer** (frozen-job cluster execution via `multiverse hpc submit` and `multiverse hpc collect`, validated on real Slurm hardware — see `RELEASING.md`)
 
-## Entry Points
+---
 
-| Surface | Command | Notes |
+## Command Surface Quick Reference
+
+| Workflow | Command | When to Use |
 |---|---|---|
-| Canonical CLI (Docker) | `multiverse run --backend docker --manifest <path> --output <dir>` | Docker is the fallback when no backend is declared. |
-| Canonical CLI (Slurm) | `multiverse hpc submit <manifest> --workdir <shared dir> --scheduler slurm` | Freezes each job on this host, submits one `sbatch` per job; `multiverse hpc collect --workdir <dir>` reports results. |
-| Simple profile (no daemon) | `multiverse run --simple --manifest <simple_manifest.yaml> --output <dir>` | Kernel path in-process; bundles at `<dir>/<job-name>/`. See [Simple Profile](#simple-profile---simple). |
-| Build SIF | `multiverse model build-sif --slug <slug> --output-dir <dir>` | Build an Apptainer SIF from a model's Dockerfile or Singularity.def. See [Building SIF Files](#building-sif-files). |
-| Source checkout | `uv run multiverse run --backend <docker\|apptainer> --manifest <path> --output <dir>` | Run without installing globally. |
-| GUI | Streamlit **Plan & Run** view | Submits to the kernel daemon (`multiverse daemon start`); see [GUI.md](GUI.md). |
-| Maintenance | `multiverse doctor`, `multiverse maintain rebuild-index`, `multiverse maintain gc --dry-run`, `multiverse maintain mlflow-sync`, `multiverse migrate`, `multiverse migrate-state-dir` | Recovery and projection commands. Use `uv run multiverse ...` from a source checkout. |
+| **Single-shot run (Docker)** | `uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output` | Default workstation benchmark; auto-converts v1 manifests and auto-builds missing local Docker images unless `--no-build`. |
+| **Single-shot run (Local Apptainer)** | `uv run multiverse run --backend apptainer --manifest run_manifest.yaml --output store/artifacts/run_output` | Single Linux server or interactive HPC compute node without Docker. Add `--accept-degraded` for `.def`-built SIFs. |
+| **Long-lived Daemon + Client** | `uv run multiverse daemon start --backend <docker\|apptainer>` then `uv run multiverse runs submit run_manifest.yaml` | Powers the Streamlit GUI and multi-run workstation sessions; survives browser or terminal disconnects. |
+| **HPC Cluster (Slurm + Apptainer)** | `uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run --scheduler slurm ...` then `uv run multiverse hpc collect --workdir /scratch/mvr-run` | Multi-node cluster execution: freezes jobs on the login node, runs one offline `sbatch` allocation per job/trial. |
+| **Dry-run Plan Inspection** | `uv run multiverse manifest plan run_manifest.yaml --backend <docker\|apptainer>` | Preview expanded `dataset × model × replicate` matrix, SPEC-01 job IDs, HKDF seeds, noun grades, and claim boundary without running containers. |
+| **Simple Self-Contained Profile** | `uv run multiverse run --simple --manifest simple.yaml --output ./bundles` | Catalog-free, inline-manifest execution writing bundles to `<output>/<job-name>/attempt-<id>/`. |
+| **Build Apptainer SIF** | `uv run multiverse model build-sif --slug <slug> [--from-digest name@sha256:...]` | Materialize a strict SIF from a pinned OCI digest (`ADR 0002`), or build a degraded SIF from `Singularity.def` (`make build-sif slug=<slug>`). |
+| **Evaluate & Report** | `uv run multiverse eval --backend auto --output <dir>` then `uv run multiverse report --output <dir> --latex table.tex` | Score launch cohorts in the evaluation container (Docker or Apptainer SIF) and generate statistical tables. |
+| **Verify & Export Bundle** | `uv run multiverse verify <bundle-dir> [--require-strict]` and `uv run multiverse bundle export <bundle-dir> --output run.tar.gz` | Standalone reviewer audit (checksums, dual-digest, claim boundary) and deterministic PAX tar export. |
 
-## Execution Pipelines
+---
 
-### Docker (default)
+## Three Execution Paths, One Promotion Contract
+
+Regardless of where a container runs, every job passes through the same **Plan → Contract v2 Mount → Semantic Validation → Atomic Promotion Saga** pipeline and produces an identical `payload_digest`:
 
 ```mermaid
 flowchart LR
-    A[run_manifest.yaml] --> B[Parse and validate]
-    B --> C[mvd kernel]
-    C --> D[Resource broker]
-    D --> E[Docker supervisor]
-    E --> F[Model container]
-    F --> G[Semantic validation]
-    G --> H[Promotion saga]
-    H --> I[Artifact bundle]
-    I --> J[SQLite rebuildable index]
-    I --> K[MLflow projection]
+    classDef control fill:#e0e7ff,stroke:#4f46e5,stroke-width:2px,color:#1e1b4b
+    classDef docker fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a8a
+    classDef hpc fill:#ccfbf1,stroke:#0d9488,stroke-width:2px,color:#134e4a
+    classDef gate fill:#fae8ff,stroke:#a21caf,stroke-width:2px,color:#4a044e
+    classDef truth fill:#fef9c3,stroke:#ca8a04,stroke-width:2px,color:#713f12
+    classDef proj fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,stroke-dasharray: 5 3,color:#111827
+
+    M["run_manifest.yaml<br/>(v2 or auto-converted v1)"]:::control --> P["PlanService<br/>SPEC-01 Job ID · HKDF Seeds<br/>Grades (1-6) · Claim Boundary"]:::control
+
+    P -->|Path A: Docker| DA["RealDockerEngine<br/>Broker Admission · Labels & Leases<br/>--network none · mem_limit · GPU"]:::docker
+    P -->|Path B: Local Apptainer| LA["LocalApptainerEngine<br/>Digest SIF Cache · Isolation Probe<br/>Detached setsid Crash-Safe Wrapper"]:::hpc
+    P -->|Path C: HPC Slurm| FR["hpc submit -> frozen.json<br/>sbatch -> Compute Node:<br/>run-local + $TMPDIR SIF Checksum"]:::hpc
+
+    DA --> VAL{"Semantic Validation &<br/>Dual-Digest Check"}:::gate
+    LA --> VAL
+    FR --> VAL
+
+    VAL --> SAGA["PromotionSaga<br/>Atomic Stage & Rename"]:::gate
+    SAGA --> BUND[("Immutable Bundle<br/>{job_folder}/attempt-{id12}/<br/>Identical payload_digest")]:::truth
+    BUND -.-> IDX[("SQLite Index &<br/>MLflow Projection")]:::proj
 ```
 
-1. **Parse and validate.** The manifest is checked against the local registry before any run is submitted.
-2. **Submit to mvd.** The CLI and GUI submit jobs through the kernel/client boundary. The kernel owns state transitions, cancellation, and execution tasks.
-3. **Launch Docker through the supervisor.** The supervisor labels containers, records launch intent in the journal, and polls through the `RealDockerEngine` adapter.
-4. **Write the model contract.** Each workspace receives `job_spec.json`; the container sees `/input/data.h5mu`, `/output/job_spec.json`, and `/output/`.
-5. **Validate outputs.** Successful container exit is not enough. Required artifacts are opened and checked before promotion.
-6. **Promote through a saga.** The workspace is staged under an owned staging directory and atomically renamed into the artifact store only after validation.
-7. **Project to MLflow.** MLflow is a projection. A valid artifact bundle can be scientifically successful even if tracking sync is pending or failed.
+---
 
-### Slurm + Apptainer
+## Path A: Workstation Docker (Default)
 
-On HPC clusters, jobs are **frozen** on the submitting host (dataset, SIF
-digest, enforcement probe and options resolved once) and each frozen job runs
-in its own allocation through `multiverse run-local`. Put the manifest's data,
-the SIF, the work directory and the virtualenv on a filesystem every compute
-node sees (e.g. `$VSC_DATA` / `$VSC_SCRATCH`), not `$HOME`-only paths.
+Docker is the default backend when neither `--backend` nor `backend:` in the manifest specifies otherwise.
 
-```bash
-uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
-  --scheduler slurm \
-  --partition batch --account <project> --time-minutes 60 --mem-gb 16
-uv run multiverse hpc collect --workdir /scratch/mvr-run
-```
+1. **Pre-flight & Auto-build**: Datasets and models are resolved from `catalog/events.jsonl`. Missing local Docker images are built automatically from `model.yaml` unless `--no-build` is passed. Missing `.obs` metadata columns (`batch_key`, `cell_type_key`) surface clear evaluation warnings before any container launches.
+2. **Broker Admission**: `ResourceBroker` reserves each job's declared `mem_limit` (from the job or `model.yaml` defaults) and checks opt-in GPU availability (`gpu: true`).
+3. **Contract v2 Execution**: `DockerSupervisor` launches the container via `RealDockerEngine` with read-only inputs (`/run/job_spec.json`, `/input/eval/data.h5mu`, `/input/assets/<name>`), writable `/output/` and `/output/checkpoint/`, network disabled, and normalized environment (`TZ=UTC`, `LC_ALL=C.UTF-8`, HKDF `PYTHONHASHSEED`).
+4. **Validation & Promotion**: Exit code `0` is never trusted alone—`PromotionSaga` opens `embeddings.h5`, validates `latent` dimensions against the dataset's `n_obs`, records SHA-256 digests into `artifact_manifest.json` + `.sha256`, and atomically renames the staged bundle into `store/artifacts/`.
 
-- Multi-cluster sites (e.g. VSC: `genius`, `wice`) need `--clusters <name>`;
-  `sacct`/`scancel` then use the same cluster, also from a later `collect`.
-- Resources: the CLI flags are defaults; the manifest's `slurm:` block (global,
-  then per job) overrides them key by key (`partition`, `account`, `qos`,
-  `clusters`, `time_minutes`, `mem_gb`, `cpus_per_task`, `gpus`,
-  `extra_directives`), and `gpu: true` asks for at least one GPU.
-- v1 manifests are converted in memory, as for `multiverse run`.
-- `--stage-dir '$TMPDIR'` copies the SIF to node-local scratch; the checksum is
-  re-verified after the copy.
-- `--max-inflight` bounds jobs submitted and not yet collected; reservations
-  are journaled in the work directory before `sbatch`.
-- Sweeps: a manifest job with a `sweep:` block is driven from the submitting
-  host (the command blocks; one Slurm job per trial; re-run the same command
-  to resume). Keep the driver on one host when the work directory is on NFS.
+### Provenance Policy on Docker (`--strict`)
 
-Each bundle records the Apptainer runtime facts (version, setuid vs
-user-namespace mode, which limits were enforced). `multiverse run --backend
-slurm` is refused with a pointer to `hpc submit`.
-
-## Run States
-
-| State | Meaning |
-|---|---|
-| `PENDING` / `ADMITTED` | The kernel accepted the run and is preparing execution. |
-| `RUNNING` | The model container is active. |
-| `TRAINING_SUCCEEDED` / `EVALUATING` | The container exited zero and post-run checks are in progress. |
-| `PROMOTING` | Validated outputs are being promoted into the artifact store. |
-| `ARTIFACT_SUCCESS` | The promoted bundle is the durable scientific result. |
-| `FAILED` | Execution failed before a valid artifact was promoted. |
-| `CANCELLED` | The user cancelled the run; workspace evidence is preserved. |
-| `RECOVERY_PENDING` | The run needs explicit user/operator recovery or adoption. |
-
-## Resuming Completed Work (`skip_completed`)
-
-Launching a manifest runs **every** job in it by default. Planning is a pure
-manifest → plan expansion: it never decides that prior work makes a job
-unnecessary. This is deliberate — a manifest you explicitly launched should run
-what it says, and a stale row in an old table must never make a requested job
-silently vanish.
-
-Skipping already-finished work is **opt-in** and **mvd-backed**:
-
-| Surface | How to enable |
-|---|---|
-| CLI | `multiverse run --manifest <path> --output <dir> --skip-completed` |
-| Manifest | `globals.skip_completed: true` |
-| GUI | **Run** tab -> *Skip completed jobs (resume)* checkbox; defaults from `globals.skip_completed` when present, otherwise off |
-
-Precedence is: CLI flag / explicit GUI user choice -> `globals.skip_completed`
--> default `false`. In the GUI, an untouched checkbox honors the manifest
-global; changing it in the Run tab is an explicit launch override. This keeps
-old manifests from skipping jobs unexpectedly while still letting you resume a
-large interrupted benchmark.
-
-When enabled, a job is skipped only when its **canonical logical run** already
-reached `ARTIFACT_SUCCESS` in the mvd state for the selected `--output`
-directory (read from the rebuildable index, falling back to the journal). A
-skipped job is never removed from the plan: it is shown — in the CLI preflight
-summary and the GUI event log — with the completing attempt id and artifact
-directory.
-
-The logical run identity folds in everything that changes the scientific result
-or execution recipe: manifest hash, dataset fingerprint, image identity, params
-hash, contract version, **seed, preprocessing, and model version**. Editing any
-of these produces a new logical run, so it is planned and runnable again even
-with `skip_completed` on.
-
-### mvd `ARTIFACT_SUCCESS` vs legacy `SUCCESS`
-
-mvd completion state is `ARTIFACT_SUCCESS`, recorded in the journal and projected
-into the rebuildable SQLite index. The legacy `runs` table's `status = 'SUCCESS'`
-is **not** authoritative for mvd-backed execution and is never consulted when
-planning or resuming a manifest. The legacy table is left intact for old
-installations and tooling, but it can neither suppress a manifest job nor mark
-one as resumable. Only `ARTIFACT_SUCCESS` with an artifact directory still on
-disk counts as completed; `FAILED`, `CANCELLED`, and `RECOVERY_PENDING` never
-skip a job.
-
-## Artifact Contract
-
-Every successful run must contain a verified `artifact_manifest.json` and `artifact_manifest.sha256`. The manifest records logical and physical run IDs, dataset fingerprint, image identity, parameter hash, timestamps, owner token, and validated artifact entries with checksums.
-
-SQLite is an index over this state, not the scientific source of truth. If the SQLite file is lost, `multiverse maintain rebuild-index` reconstructs run visibility from the journal and artifact store. For the default tutorial output directory, use:
-
-```bash
-uv run multiverse maintain rebuild-index \
-  --state-root store/artifacts/run_output \
-  --store-root store/artifacts/run_output/store
-```
-
-## Required Outputs
-
-| Artifact | Description |
-|---|---|
-| `artifact_manifest.json` + `.sha256` | Verified bundle metadata and checksum sidecar. |
-| `job_spec.json` | Exact runtime instruction passed to the model container. |
-| `embeddings.h5` | Required latent matrix at HDF5 dataset `latent`. |
-| `metrics.json` | Optional model diagnostics and metric summaries. |
-| `umap.png` | Optional visualization. |
-| `run.log` | Model SDK log written inside the container by `multiverse.worker`. |
-| `container.log` | Host-captured container stdout/stderr; present even when the container crashed before writing `run.log`. |
-| `orchestrator.log` | Host-side per-run log: admission, launch, exit classification, promotion outcome, and failure reason. |
-
-Logs for a run that fails before promotion remain in its workspace at `<state-root>/store/workspaces/<attempt-id>/`. Set `MULTIVERSE_LOG_LEVEL=DEBUG` to raise verbosity across the host logs and the in-container `run.log`.
-
-The full I/O contract is documented in [Model Container Contract](MODEL_CONTAINER_CONTRACT.md).
-
-## Image Identity and Publication Mode
-
-The two execution backends have different defaults because their typical workflows differ.
-
-### Docker (local development)
-
-Locally-built images — `make build-pca`, `docker build ...` — have no OCI registry digest. This is the normal workflow for researchers. The Docker executor accepts these images by default and records their identity as `unverified_local` in the artifact manifest.
-
-For a publication-quality run where you want the manifest to prove exactly which registry-published image ran, pass `--strict`:
+During local iteration (`make build-pca`), images live in the local Docker daemon without a remote OCI registry digest. Docker therefore defaults to **`accept_degraded=True`** so researchers can iterate freely (stamping `unverified_local` / `local_image_id` in the bundle). For publication runs against registry-pushed images, enforce strict provenance with `--strict`:
 
 ```bash
 uv run multiverse run --manifest run_manifest.yaml --output store/artifacts/run_output --strict
 ```
 
-`--strict` rejects any image that cannot be traced to a registry digest. Use this only when you have pushed and pulled your model images from a registry.
+---
 
-### Slurm + Apptainer
+## Path B: Local Apptainer (Docker-Free Single Host)
 
-On HPC, the expectation is reversed: you typically pull a known image from a registry and convert it to a SIF, so `hpc submit` requires a verifiable source by default.
-
-To run with a SIF that has no known registry provenance (e.g. a SIF built from a `.def` file), pass `--accept-degraded` or set `accept_degraded: true` in the manifest:
+Run on any Linux server or interactive cluster node with `apptainer` (or `singularity`) on `PATH`—no root privileges, no Docker daemon, and no batch scheduler required:
 
 ```bash
-uv run multiverse hpc submit run_manifest.yaml --workdir /scratch/mvr-run \
-  --scheduler slurm --accept-degraded
+uv run multiverse run --backend apptainer --manifest run_manifest.yaml --output store/artifacts/run_output
 ```
 
-## Simple Profile (`--simple`)
+Key behaviors of `LocalApptainerEngine`:
 
-`--simple` runs the same kernel path in-process (no daemon needed) and writes
-each bundle to `<output>/<job-name>/attempt-<id>/` — the layout of the former
-simple-mode runner, which was removed in 0.3.0 (its frozen output is pinned in
-`tests/fixtures/golden/simple_demo_pca/`). It is useful for scripted one-off
-runs and for testing a model image against the artifact contract.
+- **Single OCI Digest Cache (`ADR 0002`)**: Models registered with a pinned OCI digest (`name@sha256:<digest>`) are pulled once into `<state_root>/apptainer/sif/<digest>.sif`. At promotion, Multiverse verifies the **dual-digest invariant**: the runtime SIF's `built_from` must match the planned `image_identity` digest, or the run fails closed. Bare mutable tags without a digest are always refused.
+- **Local `.def` SIFs (`--accept-degraded`)**: A model with only a local `.sif` (e.g. built from `Singularity.def`) carries no OCI `built_from` link. Pass `--accept-degraded` for exploratory runs; its bundle is honestly graded `3` (non-strict).
+- **Live Isolation Probing**: On first use, `multiverse/apptainer/probe.py` tests whether the host can enforce `--net --network none`, cgroup v2 `--memory`, and `--nv`, and checks setuid vs. rootless mode. `--strict` refuses unenforceable network isolation; degraded runs record exact enforcement booleans under `runtime_environment.enforced` alongside CPU ISA and GPU hardware fingerprints.
+- **Crash-Surviving Wrapper**: Each container executes inside a detached `setsid` wrapper that writes its exit code atomically (`tmp` + rename) and registers its process group in `<state_root>/apptainer/runs/<container_id>.json`. If the CLI or daemon restarts mid-run, the kernel reconciles the live or completed container cleanly.
+
+---
+
+## Path C: HPC Cluster — Slurm + Apptainer (Frozen Jobs)
+
+On multi-node HPC clusters, compute nodes typically lack internet access and share parallel filesystems (Lustre / GPFS) where `HOME` quotas are tight and metadata storms hurt performance. Multiverse uses a **Resolve-on-Submit, Execute-from-Frozen** architecture (`multiverse hpc submit` → `multiverse run-local` → `multiverse hpc collect`):
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as Researcher / Ops
+    participant Login as Login Node<br/>(multiverse hpc submit)
+    participant FS as Shared Scratch<br/>(--workdir & SIF cache)
+    participant Slurm as Slurm Controller<br/>(sbatch / sacct)
+    participant Node as Compute Node Allocation<br/>(multiverse run-local)
+
+    User->>Login: multiverse hpc submit manifest.yaml --workdir /scratch/run --scheduler slurm
+    Login->>FS: Materialize SIF (by OCI digest or catalog SIF) & run Enforceability Probe
+    Login->>FS: Derive SPEC-01 job_id + HKDF seeds -> write signed frozen.json
+    Login->>FS: Journal reservation in workdir (honors --max-inflight)
+    Login->>Slurm: sbatch job script (partition, account, clusters, mem, gpus)
+    Slurm-->>Node: Allocate resources & start batch script (offline / air-gapped)
+    Node->>FS: Read frozen.json (ZERO tag resolution, pulls, or re-probing)
+    opt --stage-dir '$TMPDIR' enabled
+        Node->>Node: Copy SIF to node-local $TMPDIR & re-verify frozen sif_sha256
+    end
+    Node->>Node: Run LocalApptainerEngine (--containall) + PromotionSaga
+    Node->>FS: Write immutable bundle + result.json + wrapper exit file
+    User->>Login: multiverse hpc collect --workdir /scratch/run
+    Login->>Slurm: Query sacct (exit code, MaxRSS, OOM state)
+    Login->>FS: Reconcile wrapper exit file vs sacct, release reservations, update cohort.json
+    Login-->>User: Per-job status, failure triage & ready launch cohort for multiverse eval
+```
+
+### Standard Slurm Workflow
+
+Place datasets, `$MULTIVERSE_SIF_DIR`, `--workdir`, and your environment on a filesystem mounted on all compute nodes (e.g. `$VSC_DATA` / `$VSC_SCRATCH`):
 
 ```bash
-multiverse run --simple --manifest simple_manifest.yaml --output ./bundle-output
-```
+# 1. Verify Apptainer + Slurm readiness (add --deep-slurm for a 1-second live allocation smoke test)
+uv run multiverse doctor --backend slurm
 
-A simple-format manifest is self-contained — every value (image, dataset path,
-`n_obs`) is in the manifest — and is converted to v2 in memory:
-
-```yaml
-schema_version: "1"
-jobs:
-  - name: "demo_pca"
-    model:
-      slug: "pca"
-      version: "1.0.0"
-      image: "multiverse-pca:1.0.0"
-      image_digest: "sha256:..."   # optional; promotes identity kind
-    dataset:
-      slug: "demo"
-      path: "/abs/path/to/processed.h5mu"
-      n_obs: 100
-    params:
-      n_components: 20
-```
-
-| Flag | Meaning |
-|---|---|
-| `--strict` | Publication mode: refuse images with no registry provenance. |
-| `--validators basic\|strict\|developer` | Override validation level (default: `basic`). |
-| `--seed <int>` | Overrides the manifest's seed. |
-
-The kernel path never pulls images (missing ones are built from `model.yaml`
-unless `--no-build`), so the old `--no-image-pull` flag has no counterpart.
-
-## Manifest v2 and the Daemon (preview)
-
-`multiverse run` now runs on the new application layer for v1 and v2
-manifests and for manifest-less runs (every compatible dataset × model in the
-catalog, skipping pairs that already succeeded). A v1 manifest is converted in
-memory and every conversion note is printed. Missing local Docker images are
-built from the model's `model.yaml` unless `--no-build` is given, and datasets
-whose batch / cell-type keys are missing from `obs` are reported up front.
-Sweeps run as Optuna studies whose trials are ordinary identified jobs;
-`--simple` writes bundles to `<output>/<job-name>/`.
-
-The previous runner was removed in 0.3.0 after `multiverse hpc` passed the
-Slurm equivalence check (ADR 0004 Q7): `--old-runner` is refused, and Slurm
-manifests (`--backend slurm` or `globals.backend: slurm`) are refused with a
-pointer to `multiverse hpc submit`.
-
-```bash
-uv run multiverse migrate --dry-run          # import legacy registries into the catalog log
-uv run multiverse migrate
-uv run multiverse manifest convert run_manifest.yaml -o run_manifest.v2.yaml
-uv run multiverse manifest plan run_manifest.v2.yaml   # job ids, seeds, grades, claim boundary
-uv run multiverse daemon start                # long-lived kernel; keep this terminal open
-uv run multiverse runs submit run_manifest.v2.yaml [--strict] [--skip-completed]
-uv run multiverse runs list [--all]
-uv run multiverse runs hide <attempt>         # "not acceptable as my result"; journaled
-```
-
-**Hiding a run** marks its result as *not acceptable as my result*: it leaves the
-listings (the bundle stays on disk; `gc` owns removal), and `--skip-completed`
-re-runs exactly that job — the hide-then-resume workflow for a run that succeeded
-but is known bad. Resume says how many jobs it re-runs for that reason.
-
-Manifest v2 (`schema_version: 2`) writes decimals as strings
-(`learning_rate: "0.001"`), declares `replicates: N` explicitly, and names
-`global_seed`; each job's seeds derive from it per SPEC-01. `manifest convert`
-rewrites legacy manifests and prints a note for every behaviour-relevant change.
-
-## Scheduled Runs from Frozen Jobs
-
-The scheduler path never re-resolves anything inside an allocation. On the
-login node, `multiverse hpc submit` resolves every job once — SIF pulled by OCI
-digest, isolation probed, seeds derived — into `<workdir>/<job>/frozen.json`,
-then submits a batch script that runs the same reference path a local run uses:
-
-```bash
-uv run multiverse hpc submit run_manifest.v2.yaml --workdir /shared/mvr-work \
-  --scheduler slurm --partition cpu --mem-gb 32 --time-minutes 120 \
+# 2. Freeze jobs and submit to Slurm
+uv run multiverse hpc submit run_manifest.yaml \
+  --workdir /scratch/mvr-run \
+  --scheduler slurm \
+  --partition batch \
+  --account <project> \
+  --time-minutes 120 \
+  --mem-gb 32 \
+  --cpus-per-task 8 \
   --stage-dir '$TMPDIR'
-uv run multiverse hpc collect --workdir /shared/mvr-work
+
+# 3. Poll / collect completed allocations (safe to run repeatedly)
+uv run multiverse hpc collect --workdir /scratch/mvr-run
+
+# 4. Evaluate in the Apptainer evaluation SIF and export tables
+uv run multiverse eval --backend apptainer --output /scratch/mvr-run
+uv run multiverse report --output /scratch/mvr-run --csv results.csv --latex results.tex
 ```
 
-Inside the allocation, `multiverse run-local frozen.json` stages the SIF to
-node-local scratch, refuses it if its checksum differs from the frozen one, and
-runs it under Apptainer. `hpc collect` reports each job's state and flags any
-disagreement between the job's own exit file and Slurm accounting.
-`--scheduler local` / `local-batch` run the identical path on this machine;
-CI asserts that local and scheduled runs of one frozen job produce the same
-payload digest.
+### Important HPC Flags & Capabilities
 
-## Local Apptainer Backend (opt-in)
+- **Provenance default on HPC**: Because HPC benchmarks normally pull curated images, `hpc submit` defaults to **strict provenance** (`accept_degraded=False`). When running SIFs built locally from `Singularity.def` without an OCI digest, opt in explicitly with `--accept-degraded` (or `accept_degraded: true` in the manifest, or `ACCEPT_DEGRADED=1` with `make run-slurm`).
+- **Multi-cluster Slurm sites (`--clusters`)**: On sites where login nodes submit across named clusters (e.g. VSC `--clusters wice` or `--clusters genius`), pass `--clusters <name>`. The cluster name is persisted on each job handle so later `hpc collect`, `sacct`, and `scancel` calls target the right cluster automatically.
+- **Per-job resource overrides**: CLI flags (`--partition`, `--account`, `--qos`, `--time-minutes`, `--mem-gb`, `--cpus-per-task`, `--gpus`) act as defaults; top-level `slurm:` and per-job `jobs[].slurm:` blocks in `run_manifest.yaml` override them key-by-key (`extra_directives` supported). Setting `gpu: true` on a job automatically requests at least 1 GPU.
+- **Node-local SIF staging (`--stage-dir '$TMPDIR'`)**: Copies the `.sif` once to fast node-local NVMe/RAM scratch and verifies `sif_sha256` against `frozen.json` before launch—avoiding shared-filesystem metadata bottlenecks across large job arrays.
+- **Throttling & Sweeps (`--max-inflight`)**: Bounds concurrent active submissions. For jobs with a `sweep:` block, `hpc submit` drives the Optuna study from the submitting host (one frozen Slurm job per trial, releasing each reservation as trials finish; re-running the command against the same `--workdir` resumes the study).
+- **Scheduler-free testing (`--scheduler local` | `local-batch`)**: Executes the exact `freeze() -> run-local` pipeline on a single machine without Slurm.
+- *(Note: `multiverse run --backend slurm` and the retired `slurm-submit` subcommand were removed in `0.3.0` and print a pointer to `multiverse hpc submit`.)*
 
-`multiverse run --backend apptainer --manifest M --output DIR` (or
-`globals.backend: apptainer`) runs each job under bare local Apptainer on this
-host — no Docker daemon, no scheduler. Docker remains the default.
+---
 
-- **Images come from one OCI digest** (ADR 0002). A model registered with an
-  image digest runs `docker://<repository>@sha256:<digest>`, pulled once into
-  `<state>/apptainer/sif/<digest>.sif`. The bundle's `runtime_image_identity`
-  is a `sif_digest` whose `built_from` is the digest that was actually pulled;
-  if it differs from the manifest's `image_identity`, the run **fails**.
-- A model with only a `sif_path` (e.g. built from a `Singularity.def`) runs
-  degraded: it needs `--accept-degraded` and its bundle is not strict-acceptable.
-  Tags without a digest are refused.
-- **Isolation is probed, not assumed.** On first launch the engine checks whether
-  this installation can enforce `--network none`, `--memory` and `--nv`. Strict
-  mode refuses to run without network isolation; degraded mode runs and records
-  what was *not* enforced under `runtime_environment.enforced` in
-  `artifact_manifest.json`, next to the host fingerprint (CPU ISA level, GPU
-  model/driver/CUDA, thread settings).
-- Containers always run with `--containall --cleanenv`; the executor is the only
-  source of container environment, including `TZ=UTC`, `LC_ALL=C.UTF-8` and a
-  seed-derived `PYTHONHASHSEED`.
-- Runs survive the orchestrator: a detached wrapper owns the exit code, and the
-  run registry under `<state>/apptainer/runs/` lets a restarted kernel recover it.
+## Daemon Mode, Run Lifecycle, Failure Triage & Tombstone (`hide`)
 
-## Building SIF Files
-
-**Derive SIFs from the pinned image (ADR 0002).** When the model's OCI digest is
-known — `--from-digest <name>@sha256:<digest>` or the digest recorded in the
-catalog — `multiverse model build-sif` pulls the SIF from that digest into the
-content-addressed cache and records it with derivation evidence (`built_from`),
-so Apptainer runs are strict-acceptable and comparable with Docker runs of the
-same image:
+For interactive workstation use and the Streamlit GUI, start a long-lived kernel daemon bound to `<state_root>/kernel.sock`. One daemon serves one backend (`docker` or `apptainer`, recorded in `daemon.json`) and refuses plans targeting the other:
 
 ```bash
-uv run multiverse model build-sif --slug pca --from-digest ghcr.io/lab/pca@sha256:<digest>
+uv run multiverse daemon start --backend docker
+uv run multiverse daemon status
+
+uv run multiverse runs submit run_manifest.yaml --skip-completed
+uv run multiverse runs list
+uv run multiverse runs show <attempt-id>
+uv run multiverse runs cancel <attempt-id>
+uv run multiverse runs hide <attempt-id> --reason "corrupted preprocessing upstream"
 ```
 
-The definition-file and Docker-daemon methods below still work, but their SIFs
-carry no derivation evidence: they run degraded and strict mode refuses them.
+### Run State Machine & Tombstone Semantics
 
-`multiverse model build-sif` converts a model's Dockerfile or Singularity.def into an Apptainer SIF file and records it in the catalog. Requires `apptainer` (or `singularity`) on `PATH`.
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: submit_run
+    PENDING --> ADMITTED: ResourceBroker grants RAM/GPU lease
+    ADMITTED --> RUNNING: ContainerEngine.launch()
+    RUNNING --> EVALUATING: Exit code 0 (post-run checks)
+    EVALUATING --> PROMOTING: Outputs & dual-digest valid
+    PROMOTING --> ARTIFACT_SUCCESS: PromotionSaga atomic rename
 
-```bash
-# From a Singularity.def (default for built-in models; no Docker daemon)
-make build-sif slug=pca SIF_OUTPUT_DIR=/scratch/sif
+    PENDING --> CANCELLED: runs cancel
+    ADMITTED --> CANCELLED: runs cancel
+    RUNNING --> CANCELLED: CancelSaga (SIGTERM -> SIGKILL)
 
-# Build all built-ins from definition files
-make build-sifs SIF_OUTPUT_DIR=/scratch/sif
+    ADMITTED --> FAILED: Refused (strict guard / probe)
+    RUNNING --> FAILED: Non-zero exit / OOM / lost wrapper
+    EVALUATING --> FAILED: Contract violation / dual-digest mismatch
+    PROMOTING --> RECOVERY_PENDING: Interrupted promotion (quarantined)
 
-# Explicitly convert an image from a local Docker daemon
-multiverse model build-sif --slug pca --method docker-daemon --output-dir /scratch/sif/
-
-# Force-overwrite an existing SIF
-multiverse model build-sif --slug pca --output-dir /scratch/sif/ --force
+    ARTIFACT_SUCCESS --> HIDDEN_TOMBSTONE: runs hide (tombstone_run)
+    FAILED --> HIDDEN_TOMBSTONE: runs hide (tombstone_run)
 ```
 
-The output file is named `<slug>-<version>.sif` and placed in `<output-dir>` (default: `<state-root>/sif/`). After a successful build, the SIF is recorded in the catalog so runs can resolve it. A manifest job can also name a SIF directly with `model.sif_path`.
+- **Automated Failure Triage**: Every `FAILED` run is automatically classified into one of five actionable categories—`contract_violation` (missing `embeddings.h5`, wrong `n_obs`), `resource_kill` (OOM from cgroups or Slurm `sacct`), `infrastructure` (engine/scheduler fault), `model_error` (Python traceback in `container.log`), or `refused` (strict provenance or enforceability refusal)—with tailored remediation advice and log tails in `runs show`, `multiverse run`, and the GUI.
+- **Resuming (`--skip-completed`) & Partial Re-runs (`--failed-only`)**:
+  - Planning never silently drops requested jobs. Passing `--skip-completed` (or `skip_completed: true`) skips only jobs whose canonical **SPEC-01 `job_id`** already has a non-hidden `ARTIFACT_SUCCESS` bundle on disk.
+  - Passing `--failed-only` to `multiverse run` re-runs only jobs whose prior attempts all failed, seeding `/output/checkpoint/` from the last attempt's checkpoint folder.
+- **Durable Hide (`multiverse runs hide`)**: Hiding a run appends a `TOMBSTONE` event to the kernel journal (surviving `maintain rebuild-index` without deleting files on disk). Semantics (`ADR 0004 Q4`): *"not acceptable as my result"*—hidden runs disappear from default listings (`runs list --all` shows them), and `--skip-completed` deliberately **re-runs** hidden jobs so a known-bad run can be hidden and cleanly replaced.
 
-| Flag | Meaning |
-|---|---|
-| `--slug <slug>` | Model slug (required). |
-| `--output-dir <dir>` | Directory to write the `.sif` file (default: `<state-root>/sif/`). |
-| `--method docker-daemon\|def-file` | Build method; auto-detected from `model.yaml` if omitted. |
-| `--force` | Overwrite an existing `.sif` file. |
-| `--manifest <path>` | Override slug-based manifest lookup with an explicit `model.yaml` path. |
+---
 
-Auto-detection honors `apptainer.build_from`, then prefers
-`apptainer.def_file`, and only falls back to `docker-daemon`. A definition may
-say `Bootstrap: docker`; that instructs Apptainer to fetch an OCI base itself
-and does not require a Docker daemon.
+## Building Apptainer SIF Files
 
-## Evaluation Without Docker
+Multiverse supports two ways to materialize `.sif` images, corresponding to strict publication provenance vs. fast local definition builds:
 
-`multiverse eval` runs the evaluation container: the Docker image when the
-daemon answers, otherwise the same stack as an Apptainer SIF
-(`multiverse-evaluate.sif` in `$MULTIVERSE_SIF_DIR` or `<state root>/sif`,
-built from `docker-env/evaluation.def` on first use; `--image` takes another
-`.sif`). Both bind the cohort's datasets and bundles at their own paths:
+### 1. Canonical Strict Path: Derive from a Pinned OCI Digest (`ADR 0002`)
+
+Pulling a SIF from an immutable OCI manifest digest records `built_from = sha256:<digest>` in the catalog (`sif_materialized`), achieving **Grade 4 (strict-admissible)** provenance that is provably identical to Docker runs of the same digest:
 
 ```bash
-uv run multiverse eval --backend auto --cohort <launch-dir>/cohort.json
+uv run multiverse model build-sif --slug pca --from-digest ghcr.io/lab/multiverse-pca@sha256:<64-hex>
 ```
 
-Use `--backend docker` or `--backend apptainer` to make the choice explicit.
-`--backend host` (the fallback when neither runtime exists) evaluates in this
-Python environment and needs the `multiverse[eval]` extra (`make setup`).
+### 2. Docker-Free Definition or Local Daemon Builds (Degraded Provenance)
 
-## Registry Migration
-
-Since 0.3.0 the catalog event log (`<state root>/catalog/events.jsonl`) is the
-only dataset/model registry. Registries written by earlier versions
-(`asset_registry.db` and `multiverse_state.db` at the state root) are never read;
-import them once:
+When developing directly on a cluster without pushing to a container registry, build from each model's bundled `Singularity.def` (or convert from a local Docker daemon):
 
 ```bash
-uv run multiverse migrate --dry-run   # what would be imported, and every conflict
+# Build one built-in model from store/models/<slug>/container/Singularity.def
+make build-sif slug=pca SIF_OUTPUT_DIR=/scratch/sifs
+
+# Build all 7 built-in models
+make build-sifs SIF_OUTPUT_DIR=/scratch/sifs
+
+# Or via the CLI directly (methods: def-file | docker-daemon)
+uv run multiverse model build-sif --slug pca --method def-file --output-dir /scratch/sifs --force
+```
+
+> **Storage tip for HPC quotas:** The seven built-in scientific SIFs occupy ~15–20 GB combined. Set `MULTIVERSE_SIF_DIR=/scratch/<project>/sifs` (and optionally `APPTAINER_CACHEDIR` / `APPTAINER_TMPDIR` on scratch or node-local `$TMPDIR`) before building or launching `make gui` so `$HOME` or small `$VSC_DATA` quotas never fill up.
+
+---
+
+## Containerized Evaluation, Statistical Reports & Reviewer Verification
+
+### Containerized Evaluation (`multiverse eval`)
+
+`multiverse eval` never requires installing heavy single-cell Python/R stacks on the host when Docker or Apptainer is available:
+
+```bash
+# Auto-selects Docker -> Apptainer SIF (builds docker-env/evaluation.def on first use) -> host fallback
+uv run multiverse eval --backend auto --cohort store/artifacts/run_output/.multiverse/launches/<launch_id>/cohort.json
+
+# Explicit Apptainer evaluation (typical on HPC clusters; evaluates latest launch in --output)
+uv run multiverse eval --backend apptainer --output /scratch/mvr-run
+```
+
+### Statistical Reporting (`multiverse report`)
+
+Generates comparative benchmark tables from a launch's `scIB` evaluation results:
+
+```bash
+uv run multiverse report --output store/artifacts/run_output --csv benchmark.csv --latex benchmark.tex
+```
+
+- Groups multi-seed replicates (`replicates: N`) into `mean ± SD`; stamps single-seed runs explicitly with `"n=1: no uncertainty estimate"`.
+- Refuses to mix runs evaluated against different dataset bytes in the same comparison table.
+- Computes pairwise **exact unpaired permutation tests** across replicate scores with **Holm family-wise error correction**, distinguishing statistically supported differences from noise.
+
+### Standalone Reviewer Verification & Export (`multiverse verify`, `multiverse bundle`)
+
+Reviewers or collaborators can audit and exchange bundles without starting a daemon or touching a catalog:
+
+```bash
+uv run multiverse verify <bundle-dir> --require-strict
+uv run multiverse bundle export <bundle-dir> --output pbmc_multivi_attempt.tar.gz
+uv run multiverse bundle import pbmc_multivi_attempt.tar.gz --to ./imported_bundles
+```
+
+---
+
+## Simple Profile (`--simple`) and Manifest v2 Conversion
+
+- **Convert & preview legacy manifests**:
+  ```bash
+  uv run multiverse manifest template --task embedding
+  uv run multiverse manifest convert run_manifest.yaml --output run_manifest.v2.yaml
+  uv run multiverse manifest plan run_manifest.v2.yaml
+  ```
+- **Catalog-free inline runs (`--simple`)**: Executes in-process without a catalog or daemon, writing bundles to `<output>/<job-name>/attempt-<id>/`:
+  ```bash
+  uv run multiverse run --simple --manifest simple_manifest.yaml --output ./bundle-output
+  ```
+
+---
+
+## Maintenance & Upgrades
+
+### Diagnostics (`multiverse doctor`)
+
+```bash
+uv run multiverse doctor
+uv run multiverse doctor --backend apptainer
+uv run multiverse doctor --backend slurm
+uv run multiverse doctor --deep-slurm --slurm-smoke-partition batch
+uv run multiverse doctor --json
+```
+
+### Rebuilding the SQLite Index (`multiverse maintain rebuild-index`)
+
+```bash
+uv run multiverse maintain rebuild-index --state-root <state-root> --verify
+uv run multiverse maintain rebuild-index --state-root <state-root> --store-root <state-root>/store
+```
+
+### Garbage Collection (`multiverse maintain gc`)
+
+Cleans expired failed workspaces, cancelled runs, and quarantine directories (dry-run by default; promoted artifacts are never touched unless `--apply-to-promoted` is explicitly requested and an `EXPORTED` marker is present or `--no-export-required` is set):
+
+```bash
+uv run multiverse maintain gc --dry-run
+uv run multiverse maintain gc --apply --retention-failed 86400 --retention-cancelled 3600
+```
+
+### Offline MLflow Backfill (`multiverse maintain mlflow-sync`)
+
+```bash
+uv run multiverse maintain mlflow-sync --bundle <bundle-dir> --tracking-uri sqlite:////scratch/mlflow.db
+```
+
+### Migrating Pre-0.3.0 State (`multiverse migrate`)
+
+Imports legacy `asset_registry.db` and `multiverse_state.db` datasets, models, and historical runs (stamped honestly as `LEGACY_IMPORT` journal records) into `catalog/events.jsonl` and the kernel journal:
+
+```bash
+uv run multiverse migrate --dry-run
 uv run multiverse migrate
 ```
 
-The import is idempotent; on conflict `asset_registry.db` wins and the conflict is
-printed. Legacy runs are imported as `legacy_import` journal records.
-`multiverse migrate-asset-registry` was removed; it prints this pointer.
-
-## Maintenance Command Reference
-
-### `multiverse doctor`
-
-Probes state paths, container engines, storage, workspaces, the reservation ledger, and MLflow projection consistency.
-
-```bash
-multiverse doctor
-multiverse doctor --json                          # machine-readable output
-multiverse doctor --backend slurm                 # require Slurm + Apptainer readiness
-multiverse doctor --deep-slurm                    # submit a smoke job to verify Slurm end-to-end
-multiverse doctor --deep-slurm --slurm-smoke-partition gpu   # specify partition for smoke job
-multiverse doctor --repair-health-probes          # sweep expired entries from health-probe namespaces
-```
-
-`--deep-slurm` enumerates partitions via `sinfo` and submits a one-second `--wrap=true` smoke job. It briefly allocates a node, so only use it when you want to confirm Slurm is fully operational (not just installed).
-
-### `multiverse maintain rebuild-index`
-
-Reconstructs `multiverse_state.db` from the append-only journal and artifact store.
-
-```bash
-multiverse maintain rebuild-index --state-root <path> --store-root <path>
-multiverse maintain rebuild-index --state-root <path> --verify   # read-only drift check; exits 0 if in sync
-```
-
-`--verify` reports drift between the journal and the current SQLite projection without writing anything. Exit code 0 = in sync, 1 = drift detected.
-
-### `multiverse maintain gc`
-
-Garbage-collects failed workspaces, cancelled runs, and quarantine entries.
-
-```bash
-multiverse maintain gc --dry-run                           # show what would be deleted (default)
-multiverse maintain gc --apply                             # actually delete
-multiverse maintain gc --apply --no-export-required        # skip the EXPORTED marker requirement
-multiverse maintain gc --apply --apply-to-promoted         # also consider promoted artifacts (use with care)
-multiverse maintain gc --retention-failed 86400            # keep failed workspaces for 24 h (seconds)
-multiverse maintain gc --retention-cancelled 3600          # keep cancelled runs for 1 h
-```
-
-By default, `gc` requires an `EXPORTED` marker file before deleting promoted artifacts. Pass `--no-export-required` to delete without it. `--apply-to-promoted` includes promoted artifact bundles as candidates — this is a destructive operation; use only after exporting.
-
-### `multiverse migrate-state-dir`
-
-Relocates the state directory (database + store) from a pre-M1 location to the resolver's chosen location. Run this once when upgrading installations that stored state in a non-standard location.
-
-```bash
-multiverse migrate-state-dir --from /old/path --to /new/path   # preview
-multiverse migrate-state-dir --from /old/path --to /new/path --apply
-```
+---
 
 ## Troubleshooting
 
-| Symptom | Likely cause | What to do |
+| Symptom | Likely Cause | Resolution |
 |---|---|---|
-| Launch fails before container start | Manifest references stale dataset/model rows. | Regenerate the manifest from Configure or re-register the stale object. |
-| `executor crashed: unverified_local` | Running Docker path with `--strict` but image has no registry digest. | Remove `--strict` (the default is open for local builds). Slurm path: pass `--accept-degraded` if the SIF has no OCI source. |
-| Run reaches `FAILED` | Container non-zero exit, Docker launch failure, or validator refusal. | Open the artifact/workspace logs and inspect `failure_reason`. |
-| Run reaches `RECOVERY_PENDING` | Promotion or recovery found data that requires user decision. | Use recovery/quarantine reports before deleting anything. |
-| MLflow has no successful entry | Projection sync is pending or failed. | The artifact bundle is still authoritative; run `multiverse maintain mlflow-sync` later. |
-| Host evaluation dependencies missing | Docker is unavailable and `multiverse[eval]` is not installed. | Run `make setup`, then retry evaluation. |
-| SQLite state looks wrong | Index drift or DB loss. | Run `multiverse maintain rebuild-index` against the state and store roots. |
-| `multiverse run` cannot import Docker SDK | The active environment was not synced from project dependencies. | Run `uv sync --group dev`, or install the package with its declared dependencies. |
-| Catalog is empty after upgrading | Pre-0.3.0 registries are not read. | `multiverse migrate` (idempotent). |
+| `refused` / `unverified_local` on Docker | Passed `--strict` with a locally built image lacking an OCI registry digest. | Omit `--strict` during development, or push/pull the image by digest. |
+| `no Apptainer SIF and no pinned image digest` | Apptainer refuses mutable tags (`ADR 0002`), and no SIF is registered for the model. | Build or pull a SIF with `uv run multiverse model build-sif --slug <slug>` (or GUI **Catalog → Build Apptainer SIFs**). |
+| Strict refusal on Apptainer / `hpc submit` | SIF was built from `Singularity.def` (Grade 3, no `built_from`) or host lacks rootless `--net` isolation. | Use `--from-digest` for publication runs, or pass `--accept-degraded` to opt into stamped degraded provenance. |
+| `"The daemon serves docker, not apptainer"` | A running daemon locks its backend in `daemon.json`. | Stop the existing daemon from the GUI sidebar (or start a separate `--state-root`) and run `uv run multiverse daemon start --backend apptainer`. |
+| Catalog looks empty after upgrading to `0.3.0` | Legacy SQLite registries are no longer read automatically. | Run `uv run multiverse migrate` once (idempotent). |
+| Run ends in `FAILED` | Model traceback, OOM kill, or missing `embeddings.h5`. | Run `uv run multiverse runs show <attempt>` (or inspect GUI triage panel) plus `orchestrator.log` and `container.log` under `store/workspaces/<attempt>/`. |
+| SQLite listings look stale | Interrupted projection or deleted DB file. | Run `uv run multiverse maintain rebuild-index --state-root <root>`. |
